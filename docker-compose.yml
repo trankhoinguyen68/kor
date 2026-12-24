@@ -46,7 +46,7 @@ services:
       KORD_METRICS: 0.0.0.0:6566
       KORD_ALLOW_PUBLIC_BIND: "1"
     ports:
-      - "127.0.0.1:6565:6565"
+      - "127.0.0.1:${KOR_PORT:-6565}:6565"
     depends_on:
       postgres:
         condition: service_healthy
@@ -60,7 +60,7 @@ services:
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:?dat ADMIN_PASSWORD trong .env}
       FIRESTORE_DATABASE: ${FIRESTORE_DATABASE:-}
     ports:
-      - "127.0.0.1:8081:8081"
+      - "127.0.0.1:${ADMIN_PORT:-8081}:8081"
     depends_on:
       - kord
 
@@ -74,11 +74,11 @@ services:
       - kor-fnstate:/state
 
   # onCall và onRequest
-  https:
+  api:
     <<: *functions
     command: node /app/https-host/server.js /app/user
     ports:
-      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:${API_PORT:-8080}:8080"
 
 volumes:
   kor-pgdata:

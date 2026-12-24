@@ -7,5 +7,5 @@
 }
 
 {$API_DOMAIN} {
-	reverse_proxy https:8080
+	reverse_proxy api:8080
 }

@@ -1,0 +1,2 @@
+docker-compose*.yml text eol=lf
+selfhost/** text eol=lf

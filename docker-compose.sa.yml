@@ -9,4 +9,4 @@ x-sa: &sa
 
 services:
   triggers: *sa
-  https: *sa
+  api: *sa
