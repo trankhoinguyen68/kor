@@ -16,6 +16,7 @@ const http = require('node:http');
 const path = require('node:path');
 const { createRequire } = require('node:module');
 const { discover, select } = require('../lib/discover');
+const { loadModule } = require('../lib/load');
 const { Runtime } = require('../lib/runtime');
 const hybrid = require('../lib/hybrid');
 
@@ -85,7 +86,7 @@ async function main() {
   // firebase-functions reads this to decide it is not being analysed by the deploy CLI.
   process.env.FUNCTIONS_CONTROL_API = process.env.FUNCTIONS_CONTROL_API || 'false';
 
-  const mod = req(path.resolve(source, pkg.main || 'index.js'));
+  const mod = await loadModule(req, path.resolve(source, pkg.main || 'index.js'));
   const all = discover(mod);
   const chosen = select(all, { only: o.only, except: o.except });
 

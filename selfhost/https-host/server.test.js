@@ -14,7 +14,7 @@ const req = createRequire(path.join(source, 'package.json'));
 test('onRequest và onCall chạy được ngoài Cloud Functions', async (t) => {
   assert.ok(process.env.FIRESTORE_EMULATOR_HOST, 'cần FIRESTORE_EMULATOR_HOST');
   setDefaultEnv(process.env.PROJECT_ID);
-  const all = discover(load(source));
+  const all = discover(await load(source));
   const served = all.filter((f) => f.type === 'unsupported' && SERVABLE.has(f.kind));
   assert.deepStrictEqual(served.map((f) => f.name).sort(), ['addNote', 'group-boom', 'group-ping', 'hello', 'whoAmI']);
 

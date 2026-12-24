@@ -9,7 +9,9 @@
 const path = require('node:path');
 const { createRequire } = require('node:module');
 const express = require('express');
-const { discover } = require(process.env.KOR_DISCOVER || '../../functions/lib/discover');
+const discoverPath = process.env.KOR_DISCOVER || '../../functions/lib/discover';
+const { discover } = require(discoverPath);
+const { loadModule } = require(path.join(path.dirname(require.resolve(discoverPath)), 'load'));
 
 const SERVABLE = new Set(['https', 'callable', 'v1:https', 'v1:callable']);
 
@@ -22,8 +24,7 @@ function setDefaultEnv(project) {
 
 function load(source) {
   const req = createRequire(path.join(source, 'package.json'));
-  const main = req('./package.json').main || 'index.js';
-  return req(path.resolve(source, main));
+  return loadModule(req, path.resolve(source, req('./package.json').main || 'index.js'));
 }
 
 function createApp(functions, { limit = '10mb' } = {}) {
@@ -53,12 +54,12 @@ function createApp(functions, { limit = '10mb' } = {}) {
   return app;
 }
 
-function main() {
+async function main() {
   const source = path.resolve(process.argv[2] || '.');
   const project = process.env.PROJECT_ID;
   if (!project) throw new Error('Thiếu PROJECT_ID');
   setDefaultEnv(project);
-  const all = discover(load(source));
+  const all = discover(await load(source));
   const served = all.filter((f) => f.type === 'unsupported' && SERVABLE.has(f.kind));
   for (const f of all) {
     if (served.includes(f)) console.log(`✓ /${f.name}  (${f.kind})`);
@@ -69,5 +70,5 @@ function main() {
   for (const sig of ['SIGTERM', 'SIGINT']) process.on(sig, () => server.close(() => process.exit(0)));
 }
 
-if (require.main === module) main();
+if (require.main === module) main().catch((e) => { console.error(e); process.exit(1); });
 module.exports = { createApp, load, setDefaultEnv, SERVABLE };
