@@ -46,6 +46,7 @@ func runExport(args []string) {
 	dryRun := fs.Bool("dry-run", false, "read and report, write nothing to Firestore")
 	fs.StringVar(&cf.collection, "collection", "", "collection id to copy (required)")
 	fs.StringVar(&cf.project, "project", "", "destination GCP project id (required)")
+	databaseFlag(fs, &cf)
 	fs.StringVar(&cf.korAddr, "kor", "127.0.0.1:6565", "kord gRPC address (the SOURCE)")
 	fs.StringVar(&cf.creds, "creds", os.Getenv("GOOGLE_APPLICATION_CREDENTIALS"), "service account JSON for the destination project")
 	resumeAfter := fs.String("resume-after", "", "resume after this document id (overrides state file)")

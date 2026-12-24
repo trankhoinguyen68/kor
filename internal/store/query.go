@@ -241,6 +241,11 @@ func (s *Store) narrow(q *query.Query) (where string, args []any, probed bool) {
 }
 
 func (s *Store) baseConditions(q *query.Query) (string, []any) {
+	if q.AllDescendants && q.CollectionID == "" {
+		// Kindless: every document below parent, whatever its collection.
+		// The Admin SDKs' recursiveDelete sends this.
+		return "name >= $1 AND name < $2", []any{q.Parent + "/", q.Parent + "0"}
+	}
 	if q.AllDescendants {
 		// Collection-group scan under parent: any depth, matching collection id.
 		return "collection_id = $1 AND name >= $2 AND name < $3",

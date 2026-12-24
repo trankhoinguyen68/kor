@@ -243,6 +243,11 @@ func (s *Server) authorizeQuery(ctx context.Context, parent string, sq *pb.Struc
 	if err != nil {
 		return nil, nil, err
 	}
+	// A kindless query reaches every collection below parent. Only the trusted
+	// endpoint serves it.
+	if q.CollectionID == "" {
+		return nil, nil, errDenied
+	}
 	if !s.sec.canList(ctx, s.store, a, q) {
 		return nil, nil, errDenied
 	}

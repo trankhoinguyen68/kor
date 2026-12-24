@@ -179,6 +179,10 @@ func (l *listener) addTarget(ctx context.Context, pt *pb.Target) error {
 			// No client SDK offers a listener on a vector query.
 			parseErr = status.Error(codes.Unimplemented, "kor: vector queries cannot be listened to")
 		}
+		if parseErr == nil && wt.q.CollectionID == "" {
+			// Change matching is by collection id.
+			parseErr = status.Error(codes.Unimplemented, "kor: queries without a collection id cannot be listened to")
+		}
 		if parseErr == nil {
 			wt.rerun = wt.q.Limit >= 0 || wt.q.Offset > 0
 		}

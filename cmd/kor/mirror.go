@@ -23,6 +23,7 @@ func runMirror(args []string) {
 	fs := flag.NewFlagSet("mirror", flag.ExitOnError)
 	var cf copyFlags
 	fs.StringVar(&cf.project, "project", "", "GCP project id (required)")
+	databaseFlag(fs, &cf)
 	fs.StringVar(&cf.korAddr, "kor", "127.0.0.1:6565", "kord trusted gRPC address")
 	fs.StringVar(&cf.creds, "creds", os.Getenv("GOOGLE_APPLICATION_CREDENTIALS"), "service account JSON for the project")
 	feedURL := fs.String("feed", "http://127.0.0.1:6566", "kord change-feed API")

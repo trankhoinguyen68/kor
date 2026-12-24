@@ -69,6 +69,7 @@ func runBench(args []string) {
 	var cf copyFlags
 	fs.StringVar(&cf.collection, "collection", "", "collection id (required)")
 	fs.StringVar(&cf.project, "project", "", "GCP project id (required)")
+	databaseFlag(fs, &cf)
 	fs.StringVar(&cf.korAddr, "kor", "127.0.0.1:6565", "kord gRPC address")
 	fs.StringVar(&cf.creds, "creds", os.Getenv("GOOGLE_APPLICATION_CREDENTIALS"), "service account JSON")
 	n := fs.Int("n", 300, "number of documents to read per backend")
@@ -175,6 +176,7 @@ func runBench(args []string) {
 type copyFlags struct {
 	collection string
 	project    string
+	database   string
 	korAddr    string
 	creds      string
 	sample     int
@@ -185,6 +187,7 @@ func parseCopyFlags(name string, args []string, withSample bool) copyFlags {
 	var cf copyFlags
 	fs.StringVar(&cf.collection, "collection", "", "collection id to copy (required)")
 	fs.StringVar(&cf.project, "project", "", "source GCP project id (required)")
+	databaseFlag(fs, &cf)
 	fs.StringVar(&cf.korAddr, "kor", "127.0.0.1:6565", "kord gRPC address")
 	fs.StringVar(&cf.creds, "creds", os.Getenv("GOOGLE_APPLICATION_CREDENTIALS"), "service account JSON for the source project")
 	if withSample {
@@ -198,13 +201,18 @@ func parseCopyFlags(name string, args []string, withSample bool) copyFlags {
 	return cf
 }
 
+// databaseFlag adds -database, for projects that use a named database.
+func databaseFlag(fs *flag.FlagSet, cf *copyFlags) {
+	fs.StringVar(&cf.database, "database", firestore.DefaultDatabaseID, "Firestore database id")
+}
+
 // sourceClient connects to real Firestore with normal credentials.
 func sourceClient(ctx context.Context, cf copyFlags) *firestore.Client {
 	var opts []option.ClientOption
 	if cf.creds != "" {
 		opts = append(opts, option.WithCredentialsFile(cf.creds))
 	}
-	c, err := firestore.NewClient(ctx, cf.project, opts...)
+	c, err := firestore.NewClientWithDatabase(ctx, cf.project, cf.database, opts...)
 	if err != nil {
 		log.Fatalf("source client: %v", err)
 	}
@@ -219,7 +227,7 @@ func korClient(ctx context.Context, cf copyFlags) *firestore.Client {
 	if err != nil {
 		log.Fatalf("dial kor: %v", err)
 	}
-	c, err := firestore.NewClient(ctx, cf.project, option.WithGRPCConn(conn))
+	c, err := firestore.NewClientWithDatabase(ctx, cf.project, cf.database, option.WithGRPCConn(conn))
 	if err != nil {
 		log.Fatalf("kor client: %v", err)
 	}
@@ -356,6 +364,7 @@ func runImport(args []string) {
 	var cf copyFlags
 	fs.StringVar(&cf.collection, "collection", "", "collection id to copy (required)")
 	fs.StringVar(&cf.project, "project", "", "source GCP project id (required)")
+	databaseFlag(fs, &cf)
 	fs.StringVar(&cf.korAddr, "kor", "127.0.0.1:6565", "kord gRPC address")
 	fs.StringVar(&cf.creds, "creds", os.Getenv("GOOGLE_APPLICATION_CREDENTIALS"), "service account JSON for the source project")
 	resumeAfter := fs.String("resume-after", "", "resume after this document id (overrides state file)")

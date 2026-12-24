@@ -201,6 +201,10 @@ func compareMaps(a, b map[string]*pb.Value) int {
 	return cmpInt(len(ak), len(bk))
 }
 
+// minID is the smallest document id Firestore has. The Admin SDKs send it as a
+// range bound when recursiveDelete is given a collection.
+const minID = "__id-9223372036854775808__"
+
 // CompareResourceNames orders resource names segment-wise, which differs from
 // plain string order when segments contain characters below '/':
 // "a!/b" as a single segment vs "a" + "b" as two.
@@ -209,6 +213,12 @@ func CompareResourceNames(a, b string) int {
 	n := min(len(as), len(bs))
 	for i := 0; i < n; i++ {
 		if c := bytes.Compare([]byte(as[i]), []byte(bs[i])); c != 0 {
+			if as[i] == minID {
+				return -1
+			}
+			if bs[i] == minID {
+				return 1
+			}
 			return c
 		}
 	}
