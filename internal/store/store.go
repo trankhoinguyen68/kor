@@ -83,6 +83,12 @@ func Open(ctx context.Context, dsn string) (*Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("store: parse dsn: %w", err)
 	}
+	// pgxpool's default is max(4, CPUs). A commit holds its connection while it
+	// waits for a collection lock, so leave room for reads behind a queue of
+	// them. pool_max_conns in the DSN still decides.
+	if !strings.Contains(dsn, "pool_max_conns") {
+		cfg.MaxConns = max(cfg.MaxConns, 20)
+	}
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
 		return nil, fmt.Errorf("store: connect: %w", err)

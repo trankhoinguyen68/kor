@@ -45,6 +45,12 @@ admin 'http://127.0.0.1:8081/api/doc?path=things/d1' | grep -q '"v":1'
 step "onRequest"
 curl -sS --fail http://127.0.0.1:8080/hello | grep -q '"path":"/"'
 
+step "hàm thấy IP do Caddy ghi, không tin IP người gọi tự khai"
+curl -sk --fail --resolve api.localhost:443:127.0.0.1 -H 'X-Forwarded-For: 6.6.6.6' https://api.localhost/hello > "$W/ip.json"
+# địa chỉ của kord là địa chỉ Caddy gọi api từ đó
+node -e 'const ip = JSON.parse(require("fs").readFileSync(process.argv[1])).ip.replace("::ffff:", ""); console.log("req.ip =", ip, "| caddy =", process.argv[2]); if (ip === "6.6.6.6" || process.argv[2].split(" ").includes(ip)) process.exit(1)' \
+  "$W/ip.json" "$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' "$(dc ps -q kord)")"
+
 step "trình duyệt: callable, trigger, realtime, rules"
 "$FIREBASE_NODE_MODULES/.bin/esbuild" selfhost/smoke/page.mjs --bundle --format=iife --platform=browser \
   --log-level=warning --outfile="$W/b.js" --resolve-extensions=.mjs,.js --alias:firebase="$FIREBASE_NODE_MODULES/firebase"
@@ -67,6 +73,34 @@ dc exec -T api node -e '
     if (!(await db.doc("keep/k").get()).exists) throw new Error("xoá nhầm keep/k");
   })().then(() => process.exit(0), (e) => { console.error(e); process.exit(1); });
 '
+
+step "query trong transaction"
+dc exec -T api node -e '
+  const { initializeApp } = require("firebase-admin/app");
+  const { getFirestore } = require("firebase-admin/firestore");
+  initializeApp();
+  const db = getFirestore(), c = db.collection("seq");
+  const next = () => db.runTransaction(async (tx) => {
+    const last = await tx.get(c.orderBy("no", "desc").limit(1));
+    tx.set(c.doc(), { no: last.empty ? 1 : last.docs[0].get("no") + 1 });
+  });
+  Promise.all(Array.from({ length: 4 }, next)).then(async () => {
+    const nos = (await c.orderBy("no").get()).docs.map((d) => d.get("no")).join();
+    if (nos !== "1,2,3,4") throw new Error("trùng số: " + nos);
+  }).then(() => process.exit(0), (e) => { console.error(e); process.exit(1); });
+'
+
+step "chép cả database (kể cả subcollection)"
+dc exec -T api node -e '
+  const { initializeApp } = require("firebase-admin/app");
+  const { getFirestore } = require("firebase-admin/firestore");
+  initializeApp();
+  getFirestore().doc("cha/c1/con/d1/chau/g1").set({ x: 1 }).then(() => process.exit(0), () => process.exit(1));
+'
+# chưa có Firestore thật để làm nguồn: lấy chính kord làm nguồn
+dc run --rm -T -e FIRESTORE_EMULATOR_HOST=kord:6565 --entrypoint kor kord import -all -kor kord:6565 -project demo-kor
+dc run --rm -T -e FIRESTORE_EMULATOR_HOST=kord:6565 --entrypoint kor kord verify -all -kor kord:6565 -project demo-kor
+dc run --rm -T --entrypoint kor kord stats
 
 step "index"
 kor() { dc run --rm -T -v "$PWD/selfhost/smoke/firestore.indexes.json:/indexes.json:ro" --entrypoint kor kord "$@"; }

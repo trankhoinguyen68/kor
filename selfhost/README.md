@@ -79,6 +79,8 @@ Trên PowerShell dùng `curl.exe` thay cho `curl`.
 | `FIRESTORE_DATABASE` | | Database trang quản trị mở. Trống = `(default)` |
 | `FUNCTIONS_DIR` | | Thư mục functions của dự án |
 | `SERVICE_ACCOUNT_FILE` | | Khoá service account (cho `docker-compose.sa.yml`) |
+| `STORAGE_BUCKET`, `DATABASE_URL` | khi hàm dùng | Bucket Storage và Realtime Database mặc định (vẫn ở Google) |
+| `TRUST_PROXY` | | Số lớp reverse proxy trước hàm. Mặc định 1 (Caddy) |
 | `FIRESTORE_DOMAIN`, `API_DOMAIN` | khi mở web | Hai tên miền |
 | `WEB_ORIGINS` | khi mở web | Địa chỉ web được gọi vào, cách nhau bằng dấu phẩy, không có `/` cuối |
 | `RULES_FILE` | | File `firestore.rules`. Mặc định khoá hết |
@@ -126,19 +128,27 @@ Database đặt tên riêng thì thêm `--database <tên>` vào lệnh `firebase
 Tải khoá service account (Firebase Console → Project settings → Service accounts), lưu ở
 `secrets/sa.json` (thư mục này đã bị Git bỏ qua). Linux: `chmod 644 secrets/sa.json`.
 
+Chép **cả database**, gồm mọi subcollection:
+
 ```bash
 docker compose up -d --build kord
-docker compose run --rm -v "${PWD}/secrets/sa.json:/sa.json:ro" --entrypoint kor kord import -kor kord:6565 -creds /sa.json -project <project> -database <database> -collection users
+docker compose run --rm -v "${PWD}/secrets/sa.json:/sa.json:ro" --entrypoint kor kord import -all -kor kord:6565 -creds /sa.json -project <project>
 ```
 
-Kiểm lại bằng cách thay `import` thành `verify` (mong đợi `missing=0 mismatch=0`).
-Bỏ `-database` nếu dùng `(default)`.
+Rồi kiểm lại, thay `import` thành `verify` (mong đợi `missing=0 mismatch=0`).
 
-> **Quan trọng:** lệnh chỉ chép document nằm trực tiếp trong collection, **không tự chép
-> subcollection**. Mỗi subcollection phải chạy riêng bằng đường dẫn đầy đủ, ví dụ
-> `-collection users/abc123/posts`. Dự án nhiều subcollection nên viết script chép bằng Admin SDK.
+- Database đặt tên riêng: thêm `-database <tên>`, và chạy riêng cho từng database.
+- `<project>` phải trùng `PROJECT_ID`. Kiểu dữ liệu được giữ nguyên; `createTime`/`updateTime`
+  của document thì thành thời điểm chép.
+- Lệnh in số document theo từng collection, hãy so với Firebase Console.
+- Đứt giữa chừng: chạy lại là được (ghi đè). Database lớn thì dùng `-resume-after <đường/dẫn>`
+  với đường dẫn document cuối cùng đã xong, để khỏi tốn lượt đọc lại.
+- **Chép trong lúc app đang ghi sẽ sót thay đổi.** Lần chuyển thật nên tạm ngừng ghi. Document
+  đã bị xoá ở Google sau lần chép trước **không** được xoá theo ở Kor.
+- Mỗi document tốn một lượt đọc Firestore (tính tiền), `verify` tốn thêm một lượt nữa.
 
-Muốn quay về Firestore: thay `import` thành `export`, thử trước với `-dry-run`. Xem [docs/cli.md](../docs/cli.md).
+Chỉ chép một collection (không gồm subcollection): bỏ `-all`, thêm `-collection users`.
+Muốn quay về Firestore: xem `kor export` trong [docs/cli.md](../docs/cli.md) (cũng theo từng collection).
 
 ### 4. Cloud Functions
 
@@ -154,6 +164,13 @@ TypeScript được build bằng `npm run build`. Code không phải sửa.
 - **Gọi Auth, Storage, FCM của Google:** đặt `SERVICE_ACCOUNT_FILE` và dùng `docker-compose.sa.yml`.
 - **Bucket Storage mặc định:** không được tự đặt. Truyền tên bucket trong code, hoặc thêm vào `.env`:
   `FIREBASE_CONFIG={"projectId":"...","storageBucket":"..."}`
+- **`getStorage().bucket()`, `getDatabase()` không truyền tên:** đặt `STORAGE_BUCKET`, `DATABASE_URL`
+  trong `.env` (lấy từ cấu hình web của dự án).
+- **Transaction:** đọc bằng `get`, query và `count()` đều được, như trên Firestore. Khác một điểm:
+  Kor không khoá lúc đọc mà kiểm lại lúc commit. Nhiều người giành đúng một chỗ thì transaction
+  tự chạy lại, quá số lần thử (mặc định 5) thì báo `ABORTED`.
+- **IP người gọi** (`rawRequest.ip`): là IP thật khi đi qua Caddy. Docker Desktop (Windows, Mac) có thể
+  che IP gốc, lúc đó mọi người dùng chung một IP: nếu hàm của bạn chặn theo IP, hãy chạy trên Linux.
 - **Địa chỉ hàm:** `/<tên hàm>`. Hàm gom nhóm `exports.api = { ping }` là `/api-ping`.
 - **Chỉ có `onCall`/`onRequest`:** service `triggers` sẽ khởi động lại liên tục. Chạy `docker compose up -d --build kord admin api`.
 - **Sửa code xong:** `docker compose up -d --build` lại.
@@ -269,7 +286,11 @@ git merge upstream/main
 
 GitHub Actions dựng cả bộ và chạy [`smoke/run.sh`](smoke/run.sh) mỗi lần push:
 trang quản trị (database đặt tên riêng), `onRequest`, `onCall`, trigger, realtime trên trình duyệt
-qua HTTPS, rules chặn đúng, `recursiveDelete`, index, sao lưu và khôi phục.
+qua HTTPS, rules chặn đúng, IP người gọi, query trong transaction, `recursiveDelete`, lệnh chép cả
+database, index, sao lưu và khôi phục.
+
+**Chưa có:** `sum()`/`average()`; giới hạn thời gian chạy và số lượt song song theo từng hàm (mọi
+hàm `onRequest`/`onCall` chung một tiến trình, một hàm sập thì cả nhóm khởi động lại).
 
 **Chưa kiểm:** đăng nhập thật bằng Firebase Auth với bộ này, service account, `kor import` từ
-Firestore thật, tên miền thật, máy Windows/Mac, tải nặng.
+Firestore thật (mới thử với emulator), tên miền thật, máy Windows/Mac, tải nặng.

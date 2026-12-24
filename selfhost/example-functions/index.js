@@ -9,7 +9,7 @@ initializeApp();
 const db = getFirestore();
 
 exports.hello = onRequest({ cors: true }, async (req, res) => {
-  res.json({ url: req.originalUrl, path: req.path, q: req.query.q ?? null, body: req.body ?? null, raw: req.rawBody?.length ?? 0 });
+  res.json({ url: req.originalUrl, path: req.path, q: req.query.q ?? null, body: req.body ?? null, raw: req.rawBody?.length ?? 0, ip: req.ip });
 });
 
 exports.addNote = onCall(async (request) => {

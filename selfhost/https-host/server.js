@@ -11,14 +11,16 @@ const { createRequire } = require('node:module');
 const express = require('express');
 const discoverPath = process.env.KOR_DISCOVER || '../../functions/lib/discover';
 const { discover } = require(discoverPath);
-const { loadModule } = require(path.join(path.dirname(require.resolve(discoverPath)), 'load'));
+const libDir = path.dirname(require.resolve(discoverPath));
+const { loadModule } = require(path.join(libDir, 'load'));
+const { firebaseConfig } = require(path.join(libDir, 'env'));
 
 const SERVABLE = new Set(['https', 'callable', 'v1:https', 'v1:callable']);
 
 function setDefaultEnv(project) {
   process.env.GCLOUD_PROJECT ||= project;
   process.env.GOOGLE_CLOUD_PROJECT ||= project;
-  process.env.FIREBASE_CONFIG ||= JSON.stringify({ projectId: project });
+  process.env.FIREBASE_CONFIG ||= firebaseConfig(project);
   process.env.FUNCTIONS_CONTROL_API ||= 'false';
 }
 
@@ -30,6 +32,9 @@ function load(source) {
 function createApp(functions, { limit = '10mb' } = {}) {
   const app = express();
   app.disable('x-powered-by');
+  // Như Cloud Functions: req.ip là người gọi, không phải reverse proxy đứng trước.
+  // TRUST_PROXY = số lớp proxy (mặc định 1, là Caddy).
+  app.set('trust proxy', Number(process.env.TRUST_PROXY ?? 1));
   // Giống Cloud Functions: req.body đã phân tích sẵn, req.rawBody là bytes gốc.
   const verify = (req, _res, buf) => { req.rawBody = buf; };
   app.use(express.json({ limit, verify, type: ['application/json', 'application/*+json'] }));

@@ -28,7 +28,12 @@ test('onRequest và onCall chạy được ngoài Cloud Functions', async (t) =>
   const hello = await (await fetch(`${base}/hello/a/b?q=1`, {
     method: 'POST', headers: { 'content-type': 'application/json' }, body: '{"x":1}',
   })).json();
-  assert.deepStrictEqual(hello, { url: '/a/b?q=1', path: '/a/b', q: '1', body: { x: 1 }, raw: 7 });
+  const { ip: direct, ...rest } = hello;
+  assert.deepStrictEqual(rest, { url: '/a/b?q=1', path: '/a/b', q: '1', body: { x: 1 }, raw: 7 });
+  assert.match(direct, /127\.0\.0\.1$/);
+  // Sau một lớp proxy, req.ip là địa chỉ proxy đó ghi vào, không phải cái người gọi tự khai.
+  const behind = await (await fetch(`${base}/hello`, { headers: { 'x-forwarded-for': '6.6.6.6, 203.0.113.7' } })).json();
+  assert.strictEqual(behind.ip, '203.0.113.7');
   assert.strictEqual(await (await fetch(`${base}/group-ping`)).text(), 'pong');
   t.mock.method(console, 'error', () => {});
   assert.strictEqual((await fetch(`${base}/group-boom`)).status, 500);

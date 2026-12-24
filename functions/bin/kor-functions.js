@@ -17,6 +17,7 @@ const path = require('node:path');
 const { createRequire } = require('node:module');
 const { discover, select } = require('../lib/discover');
 const { loadModule } = require('../lib/load');
+const { firebaseConfig } = require('../lib/env');
 const { Runtime } = require('../lib/runtime');
 const hybrid = require('../lib/hybrid');
 
@@ -83,6 +84,8 @@ async function main() {
   }
   const project = o.project || process.env.GCLOUD_PROJECT || process.env.GOOGLE_CLOUD_PROJECT;
   if (!project && !o.list) throw new Error('--project is required (or GCLOUD_PROJECT)');
+  // What Cloud Functions sets, so initializeApp() finds the default bucket and database.
+  if (project) process.env.FIREBASE_CONFIG = process.env.FIREBASE_CONFIG || firebaseConfig(project);
   // firebase-functions reads this to decide it is not being analysed by the deploy CLI.
   process.env.FUNCTIONS_CONTROL_API = process.env.FUNCTIONS_CONTROL_API || 'false';
 

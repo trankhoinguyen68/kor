@@ -36,10 +36,18 @@ func main() {
 	}
 	switch os.Args[1] {
 	case "import":
+		if wantsAll(os.Args[2:]) {
+			runImportAll(os.Args[2:])
+			return
+		}
 		runImport(os.Args[2:])
 	case "export":
 		runExport(os.Args[2:])
 	case "verify":
+		if wantsAll(os.Args[2:]) {
+			runVerifyAll(os.Args[2:])
+			return
+		}
 		runVerify(os.Args[2:])
 	case "stats":
 		runStats(os.Args[2:])
