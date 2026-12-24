@@ -39,6 +39,9 @@ function createApp(functions, { limit = '10mb' } = {}) {
   for (const { name, fn } of functions) {
     // Lỗi trong một hàm chỉ làm hỏng request đó, không làm sập server.
     app.use(`/${name}`, (req, res, next) => {
+      // Trên Cloud Functions, đường dẫn hàm thấy không có tên hàm ở đầu.
+      req.originalUrl = req.url;
+      req.baseUrl = '';
       Promise.resolve().then(() => fn(req, res)).catch(next);
     });
   }

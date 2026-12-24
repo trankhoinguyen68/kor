@@ -58,6 +58,7 @@ services:
       FIRESTORE_EMULATOR_HOST: kord:6565
       PROJECT_ID: ${PROJECT_ID:?dat PROJECT_ID trong .env}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:?dat ADMIN_PASSWORD trong .env}
+      FIRESTORE_DATABASE: ${FIRESTORE_DATABASE:-}
     ports:
       - "127.0.0.1:8081:8081"
     depends_on:

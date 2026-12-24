@@ -1,0 +1,12 @@
+# Gắn khoá service account cho functions gọi Auth, Storage của Google.
+#   docker compose -f docker-compose.yml -f docker-compose.sa.yml --profile functions up -d --build
+# File khoá phải để user trong container đọc được (uid 1000). KHÔNG commit file này.
+x-sa: &sa
+  environment:
+    GOOGLE_APPLICATION_CREDENTIALS: /run/sa.json
+  volumes:
+    - ${SERVICE_ACCOUNT_FILE:?dat SERVICE_ACCOUNT_FILE trong .env}:/run/sa.json:ro
+
+services:
+  triggers: *sa
+  https: *sa

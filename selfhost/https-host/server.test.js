@@ -28,7 +28,7 @@ test('onRequest và onCall chạy được ngoài Cloud Functions', async (t) =>
   const hello = await (await fetch(`${base}/hello/a/b?q=1`, {
     method: 'POST', headers: { 'content-type': 'application/json' }, body: '{"x":1}',
   })).json();
-  assert.deepStrictEqual(hello, { path: '/a/b', q: '1', body: { x: 1 }, raw: 7 });
+  assert.deepStrictEqual(hello, { url: '/a/b?q=1', path: '/a/b', q: '1', body: { x: 1 }, raw: 7 });
   assert.strictEqual(await (await fetch(`${base}/group-ping`)).text(), 'pong');
   t.mock.method(console, 'error', () => {});
   assert.strictEqual((await fetch(`${base}/group-boom`)).status, 500);

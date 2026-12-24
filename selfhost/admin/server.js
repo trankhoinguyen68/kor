@@ -6,7 +6,7 @@ const { initializeApp } = require('firebase-admin/app');
 const { getFirestore, FieldPath, FieldValue } = require('firebase-admin/firestore');
 const { encode, decode } = require('./codec');
 
-const { PROJECT_ID, ADMIN_PASSWORD, FIRESTORE_EMULATOR_HOST } = process.env;
+const { PROJECT_ID, ADMIN_PASSWORD, FIRESTORE_EMULATOR_HOST, FIRESTORE_DATABASE } = process.env;
 const PORT = Number(process.env.PORT || 8081);
 const PAGE = 50;
 
@@ -15,8 +15,8 @@ if (!FIRESTORE_EMULATOR_HOST) throw new Error('Thiếu FIRESTORE_EMULATOR_HOST (
 if (!PROJECT_ID) throw new Error('Thiếu PROJECT_ID');
 if (!ADMIN_PASSWORD || ADMIN_PASSWORD.length < 8) throw new Error('ADMIN_PASSWORD phải từ 8 ký tự');
 
-initializeApp({ projectId: PROJECT_ID });
-const db = getFirestore();
+const app = initializeApp({ projectId: PROJECT_ID });
+const db = getFirestore(app, FIRESTORE_DATABASE || '(default)');
 db.settings({ useBigInt: true });
 
 const sha = (s) => crypto.createHash('sha256').update(s).digest();
