@@ -255,6 +255,8 @@ func (s *Store) CommitGuarded(ctx context.Context, ws []*pb.Write, guard Guard) 
 type GuardDoc struct {
 	Name          string
 	Before, After *Doc
+	// ReadOnly: the commit only verifies this document, it does not write it.
+	ReadOnly bool
 }
 
 // GuardReader reads other documents for a guard: Get as committed before
@@ -448,9 +450,16 @@ func (s *Store) applyCommit(ctx context.Context, ws []*pb.Write, extraLocks []st
 	}
 
 	if guard != nil {
+		written := make(map[string]bool, len(targets))
+		for _, w := range ws {
+			if _, verify := writes.VerifyName(w); !verify {
+				name, _ := writes.TargetName(w)
+				written[name] = true
+			}
+		}
 		gds := make([]GuardDoc, 0, len(targets))
 		for _, name := range targets {
-			gds = append(gds, GuardDoc{Name: name, Before: guardBefore[name], After: stateDoc(states[name])})
+			gds = append(gds, GuardDoc{Name: name, Before: guardBefore[name], After: stateDoc(states[name]), ReadOnly: !written[name]})
 		}
 		if err := guard(ctx, commitTime, gds, &guardReader{tx: tx, states: states}); err != nil {
 			return nil, time.Time{}, err

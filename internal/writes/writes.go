@@ -47,6 +47,9 @@ func TargetName(w *pb.Write) (string, error) {
 		}
 		return op.Transform.GetDocument(), nil
 	default:
+		if name, ok := VerifyName(w); ok {
+			return name, nil
+		}
 		return "", status.Errorf(codes.InvalidArgument, "write has no operation")
 	}
 }
@@ -59,6 +62,13 @@ func Apply(state *DocState, w *pb.Write, commitTime time.Time) (*pb.WriteResult,
 	}
 
 	var transformResults []*pb.Value
+
+	if _, ok := VerifyName(w); ok {
+		if w.GetUpdateMask() != nil || len(w.GetUpdateTransforms()) > 0 {
+			return nil, status.Error(codes.InvalidArgument, "verify write cannot change the document")
+		}
+		return &pb.WriteResult{UpdateTime: timestamppb.New(commitTime)}, nil
+	}
 
 	switch op := w.GetOperation().(type) {
 	case *pb.Write_Update:

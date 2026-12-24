@@ -33,6 +33,8 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
+
+	"github.com/omelas-tech/kor/internal/writes"
 )
 
 // Options configures the gateway.
@@ -133,6 +135,25 @@ func outgoing(ctx context.Context, authorization string) context.Context {
 // --- REST --------------------------------------------------------------------
 
 var unmarshal = protojson.UnmarshalOptions{DiscardUnknown: true}
+
+// restoreVerify puts back the verify writes of a JSON commit, which protojson
+// drops because the published Write has no such field (see writes.VerifyName).
+func restoreVerify(body []byte, req *pb.CommitRequest) {
+	var raw struct {
+		Writes []struct {
+			Verify string `json:"verify"`
+		} `json:"writes"`
+	}
+	if json.Unmarshal(body, &raw) != nil {
+		return
+	}
+	for i, w := range raw.Writes {
+		if w.Verify != "" && i < len(req.Writes) && req.Writes[i].GetOperation() == nil {
+			writes.SetVerify(req.Writes[i], w.Verify)
+		}
+	}
+}
+
 var marshal = protojson.MarshalOptions{}
 
 func (g *gateway) rest(w http.ResponseWriter, r *http.Request) {
@@ -171,6 +192,7 @@ func (g *gateway) rest(w http.ResponseWriter, r *http.Request) {
 	case "commit":
 		req := &pb.CommitRequest{}
 		if parse(req) {
+			restoreVerify(body, req)
 			req.Database = resource
 			res, err := g.client.Commit(ctx, req)
 			writeProto(w, res, err)

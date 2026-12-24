@@ -232,6 +232,13 @@ func (sec *security) guard(a map[string]any) store.Guard {
 			if err := sec.checkName(d.Name); err != nil {
 				return err
 			}
+			if d.ReadOnly {
+				// Only a transaction's check of what it read: a read.
+				if !sec.decide(ctx, rules.DocRequest("get", d.Name, a, commitTime, resourceOf(d.Before), nil, g), b) {
+					return errDenied
+				}
+				continue
+			}
 			method := "update"
 			switch {
 			case d.Before == nil && d.After != nil:

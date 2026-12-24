@@ -86,6 +86,7 @@ production application's full API test suite passing against Kor unchanged):
 - **Transactions under contention** read a consistent view and queue on documents
   that keep conflicting, instead of losing attempt after attempt.
 - **`ListDocuments`** (`listDocuments()`), and a stable field order on reads.
+- **Browser and mobile SDK transactions**, including documents they only read.
 - **Queries and `count()` inside transactions** (server SDKs): the commit runs
   each query again under a collection lock and aborts if the answer changed
 - `Commit`, `BatchWrite`, `BatchGetDocuments`, `GetDocument`,

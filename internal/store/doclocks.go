@@ -224,7 +224,11 @@ func (s *Store) lockWrites(ctx context.Context, owner string, ws []*pb.Write) {
 	}
 	names := make([]string, 0, len(ws))
 	for _, w := range ws {
-		// A malformed write is reported by the commit itself.
+		// A malformed write is reported by the commit itself. A verify write
+		// changes nothing, so it need not wait for anyone.
+		if _, verify := writes.VerifyName(w); verify {
+			continue
+		}
 		if name, err := writes.TargetName(w); err == nil {
 			names = append(names, name)
 		}
