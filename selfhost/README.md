@@ -276,7 +276,7 @@ git merge upstream/main
 | `port is already allocated` | Đổi `KOR_PORT`, `ADMIN_PORT`, `API_PORT` |
 | `no servable functions selected` | Không có trigger hay lịch hẹn: đừng chạy `triggers` |
 | Trigger không chạy ngay sau khi khởi động | Đợi vài giây. Ghi trước lúc đăng ký xong không kích hoạt |
-| `permission-denied` ở web | Chưa đặt `RULES_FILE`, hoặc Kor chặn chặt hơn (xem bước 1) |
+| `permission-denied` ở web | Chưa đặt `RULES_FILE`, hoặc Kor chặn chặt hơn (xem bước 1, gồm `RULES_LIST_ABSENT_FIELDS`) |
 | Web mất kết nối sau khi `kord` khởi động lại | Caddy dùng chung mạng với `kord`: `docker compose restart caddy` |
 | Lỗi CORS | `WEB_ORIGINS` phải đúng địa chỉ web, gồm cả `https://` |
 | Không có chứng chỉ HTTPS | Tên miền chưa trỏ đúng, hoặc cổng 80/443 bị chặn: `docker compose logs caddy` |
@@ -295,6 +295,19 @@ GitHub Actions dựng cả bộ và chạy [`smoke/run.sh`](smoke/run.sh) mỗi 
 trang quản trị (database đặt tên riêng), `onRequest`, `onCall`, trigger, realtime trên trình duyệt
 qua HTTPS, rules chặn đúng, IP người gọi, query trong transaction, `recursiveDelete`, lệnh chép cả
 database, index, sao lưu và khôi phục.
+
+Đã chạy thử thêm (một lần, không nằm trong CI) với một ứng dụng thật có sẵn: hơn 150 test viết cho
+emulator Firestore cho kết quả **giống hệt** emulator 1.22.0 từng test một (bật
+`RULES_LIST_ABSENT_FIELDS=1`), và trên trình duyệt thì đăng nhập, bán hàng qua Cloud Function, xem dữ
+liệu đổi realtime đều chạy (đăng nhập qua emulator Auth).
+
+## Transaction khác Firestore chỗ nào
+
+- Tài liệu vừa gây tranh chấp thì các transaction sau **xếp hàng** để đọc nó (tối đa vài giây mỗi
+  lượt), thay vì cùng đọc rồi cùng hỏng. Hàng đợi nằm trong bộ nhớ một `kord`.
+- Đọc trong transaction mà dữ liệu đã đọc trước đó vừa bị đổi thì transaction bị huỷ ngay (SDK tự
+  chạy lại).
+- Một `kord` chỉ phục vụ web/app của **một** project; project khác cần thêm một `kord`.
 
 **Chưa có:** `sum()`/`average()`; giới hạn thời gian chạy và số lượt song song theo từng hàm (mọi
 hàm `onRequest`/`onCall` chung một tiến trình, một hàm sập thì cả nhóm khởi động lại).
