@@ -1,43 +1,271 @@
 # Chạy Kor trên máy của bạn
 
-Bản fork của [omelas-tech/kor](https://github.com/omelas-tech/kor) (Apache 2.0).
-Kor vẫn là bản alpha, hãy sao lưu và thử kỹ trước khi dùng thật.
+[![selfhost](https://github.com/trankhoinguyen68/kor/actions/workflows/selfhost.yml/badge.svg)](https://github.com/trankhoinguyen68/kor/actions/workflows/selfhost.yml)
 
-## Chạy
-    cp .env.example .env                                   # rồi điền
-    docker compose up -d --build                           # Kor + PostgreSQL + trang quản trị
-    docker compose --profile functions up -d --build       # thêm Cloud Functions
+Bộ này thay **Firestore** và **Cloud Functions** bằng máy của bạn, giữ nguyên SDK Firebase.
+Đây là fork của [omelas-tech/kor](https://github.com/omelas-tech/kor) (Apache 2.0). Kor còn là
+bản alpha: **sao lưu đều, thử kỹ trước khi dùng thật.**
 
-| File thêm vào | Dùng khi |
+- [Gồm những gì](#gồm-những-gì) · [Chạy thử](#chạy-thử-5-phút) · [Cấu hình](#cấu-hình-env)
+- [Đưa một dự án vào](#đưa-một-dự-án-vào) · [Nhiều dự án](#nhiều-dự-án-trên-một-máy)
+- [Vận hành](#vận-hành) · [Lỗi hay gặp](#lỗi-hay-gặp) · [Đã kiểm tới đâu](#đã-kiểm-tới-đâu)
+
+## Gồm những gì
+
+```
+ web / app ──HTTPS──> caddy ──┬──> kord (Firestore) ──> postgres
+   (SDK Firebase)             └──> api (onCall, onRequest) ──┘
+                        triggers (onDocument*, onSchedule) <── kord
+ bạn ──http://localhost:8081──> admin (xem, sửa dữ liệu)
+```
+
+| Service | Làm gì | Khi nào chạy |
+|---|---|---|
+| `postgres` | Lưu toàn bộ dữ liệu | luôn |
+| `kord` | Server nói giao thức Firestore | luôn |
+| `admin` | Trang quản trị | luôn |
+| `triggers` | `onDocument*`, `onSchedule` | profile `functions` |
+| `api` | `onRequest`, `onCall` | profile `functions` |
+| `caddy` | HTTPS cho web/app bên ngoài | thêm `docker-compose.web.yml` |
+
+**Vẫn nằm ở Google:** Firebase Auth (đăng nhập), Storage, FCM.
+**Không chạy được:** trigger của Auth, Storage, Pub/Sub, task queue; trigger Firestore kiểu v1;
+trigger có ký tự đại diện ở tên collection (`{col}/{id}`).
+
+## Cần có
+
+- Docker kèm **Compose 2.24 trở lên** (`docker compose version`). Windows/Mac dùng Docker Desktop.
+- Để web gọi vào: hai tên miền (hoặc tên miền phụ) trỏ về máy, mở được cổng 80 và 443.
+
+## Chạy thử (5 phút)
+
+```bash
+git clone https://github.com/trankhoinguyen68/kor.git
+cd kor
+cp .env.example .env
+```
+
+Mở `.env`, điền 3 dòng:
+
+```ini
+PROJECT_ID=demo-kor
+ADMIN_PASSWORD=mat-khau-it-nhat-8-ky-tu
+POSTGRES_PASSWORD=chiDungChuVaSo123
+```
+
+Chạy kèm functions ví dụ (`selfhost/example-functions`). Lần đầu build mất vài phút:
+
+```bash
+docker compose --profile functions up -d --build
+```
+
+- Trang quản trị: http://localhost:8081 (user `admin`)
+- `onRequest` ví dụ: http://localhost:8080/hello
+- Gọi `addNote`, rồi mở collection `notes` ở trang quản trị: trigger `onNote` tự thêm field `length`.
+
+```bash
+curl -X POST http://localhost:8080/addNote -H "Content-Type: application/json" -d '{"data":{"text":"xin chao"}}'
+```
+
+Trên PowerShell dùng `curl.exe` thay cho `curl`.
+
+## Cấu hình (`.env`)
+
+| Biến | Bắt buộc | Ý nghĩa |
+|---|---|---|
+| `PROJECT_ID` | có | Project ID Firebase của dự án |
+| `ADMIN_PASSWORD` | có | Mật khẩu trang quản trị, từ 8 ký tự |
+| `POSTGRES_PASSWORD` | có | Chỉ chữ và số. **Chỉ có tác dụng ở lần chạy đầu** |
+| `FIRESTORE_DATABASE` | | Database trang quản trị mở. Trống = `(default)` |
+| `FUNCTIONS_DIR` | | Thư mục functions của dự án |
+| `SERVICE_ACCOUNT_FILE` | | Khoá service account (cho `docker-compose.sa.yml`) |
+| `FIRESTORE_DOMAIN`, `API_DOMAIN` | khi mở web | Hai tên miền |
+| `WEB_ORIGINS` | khi mở web | Địa chỉ web được gọi vào, cách nhau bằng dấu phẩy, không có `/` cuối |
+| `RULES_FILE` | | File `firestore.rules`. Mặc định khoá hết |
+| `KOR_PORT`, `ADMIN_PORT`, `API_PORT` | | Đổi cổng trên máy (6565, 8081, 8080) |
+
+**Gõ lệnh ngắn hơn:** thêm vào `.env` rồi chỉ cần `docker compose up -d --build`:
+
+```ini
+COMPOSE_PROFILES=functions
+COMPOSE_PATH_SEPARATOR=:
+COMPOSE_FILE=docker-compose.yml:docker-compose.web.yml:docker-compose.sa.yml
+```
+
+Bỏ file nào không dùng. Phần dưới giả sử bạn đã đặt như vậy.
+
+## Đưa một dự án vào
+
+Làm theo thứ tự. **Chép dữ liệu (bước 3) trước khi bật functions lần đầu**, để trigger không
+chạy trên dữ liệu cũ.
+
+### 1. Rules
+
+Lấy `firestore.rules` của dự án (Firebase Console → Firestore → Rules), đặt `RULES_FILE` trỏ tới nó.
+Sửa file thì Kor tự nạp lại sau khoảng 5 giây.
+
+- Một bộ Kor dùng **một** file rules cho mọi database của project.
+- Kor có thể **chặn chặt hơn** Firestore với query lọc theo khoảng (`<`, `>`) mà rules cũng kiểm
+  field đó. Thử kỹ các màn hình có danh sách. Chi tiết: [docs/security.md](../docs/security.md).
+
+### 2. Index (cho nhanh, không bắt buộc)
+
+Không có index thì query vẫn đúng, chỉ chậm khi dữ liệu lớn.
+
+```bash
+firebase firestore:indexes --project <project> > firestore.indexes.json
+docker compose run --rm -v "${PWD}/firestore.indexes.json:/indexes.json:ro" --entrypoint kor kord index apply -file /indexes.json -all
+docker compose run --rm --entrypoint kor kord index backfill
+```
+
+Database đặt tên riêng thì thêm `--database <tên>` vào lệnh `firebase`.
+
+### 3. Chép dữ liệu
+
+Tải khoá service account (Firebase Console → Project settings → Service accounts), lưu ở
+`secrets/sa.json` (thư mục này đã bị Git bỏ qua). Linux: `chmod 644 secrets/sa.json`.
+
+```bash
+docker compose up -d --build kord
+docker compose run --rm -v "${PWD}/secrets/sa.json:/sa.json:ro" --entrypoint kor kord import -kor kord:6565 -creds /sa.json -project <project> -database <database> -collection users
+```
+
+Kiểm lại bằng cách thay `import` thành `verify` (mong đợi `missing=0 mismatch=0`).
+Bỏ `-database` nếu dùng `(default)`.
+
+> **Quan trọng:** lệnh chỉ chép document nằm trực tiếp trong collection, **không tự chép
+> subcollection**. Mỗi subcollection phải chạy riêng bằng đường dẫn đầy đủ, ví dụ
+> `-collection users/abc123/posts`. Dự án nhiều subcollection nên viết script chép bằng Admin SDK.
+
+Muốn quay về Firestore: thay `import` thành `export`, thử trước với `-dry-run`. Xem [docs/cli.md](../docs/cli.md).
+
+### 4. Cloud Functions
+
+```ini
+FUNCTIONS_DIR=../du-an/functions
+```
+
+Thư mục cần có `package.json` (trường `main`, kèm `firebase-functions` và `firebase-admin`).
+TypeScript được build bằng `npm run build`. Code không phải sửa.
+
+- **Biến môi trường và secret** (`defineString`, `defineSecret`): ghi vào `<FUNCTIONS_DIR>/.env`.
+  Chỉ file `.env` được đọc, không đọc `.env.<project>` hay `.secret.local`.
+- **Gọi Auth, Storage, FCM của Google:** đặt `SERVICE_ACCOUNT_FILE` và dùng `docker-compose.sa.yml`.
+- **Bucket Storage mặc định:** không được tự đặt. Truyền tên bucket trong code, hoặc thêm vào `.env`:
+  `FIREBASE_CONFIG={"projectId":"...","storageBucket":"..."}`
+- **Địa chỉ hàm:** `/<tên hàm>`. Hàm gom nhóm `exports.api = { ping }` là `/api-ping`.
+- **Chỉ có `onCall`/`onRequest`:** service `triggers` sẽ khởi động lại liên tục. Chạy `docker compose up -d --build kord admin api`.
+- **Sửa code xong:** `docker compose up -d --build` lại.
+
+Xem nhật ký: `docker compose logs -f api triggers`
+
+Sau khi chạy ở đây, **xoá hàm đó trên Google** (`firebase functions:delete <tên>`), kẻo lịch hẹn chạy hai nơi.
+
+### 5. Cho web/app gọi vào
+
+Trỏ hai tên miền về máy, mở cổng 80 và 443, rồi:
+
+```ini
+FIRESTORE_DOMAIN=db.example.com
+API_DOMAIN=api.example.com
+WEB_ORIGINS=https://example.com
+RULES_FILE=../du-an/firestore.rules
+```
+
+Caddy tự xin chứng chỉ HTTPS. Sửa trong code web:
+
+```js
+import { initializeFirestore } from "firebase/firestore";
+import { getFunctions, httpsCallable } from "firebase/functions";
+
+// thay cho getFirestore(app); bỏ tham số cuối nếu dùng (default)
+const db = initializeFirestore(app, { host: "db.example.com", ssl: true }, "<database>");
+
+// thay cho getFunctions(app, "asia-southeast1")
+const functions = getFunctions(app, "https://api.example.com");
+```
+
+`getAuth(app)` giữ nguyên. Đừng gọi `connectFirestoreEmulator`.
+
+- Web có **Content-Security-Policy** thì thêm hai tên miền vào `connect-src`.
+- Android/iOS/Flutter: đặt `host` của Firestore, xem [docs/security.md](../docs/security.md).
+- Web vẫn để ở Firebase Hosting được, chỉ phần dữ liệu và functions về máy bạn.
+
+## Nhiều dự án trên một máy
+
+Mỗi dự án một thư mục riêng. Compose đặt tên theo thư mục nên dữ liệu không lẫn nhau.
+
+```bash
+git clone https://github.com/trankhoinguyen68/kor.git kor-duan-b
+```
+
+Trong `.env` của dự án thứ hai, đổi cổng: `KOR_PORT=6575`, `ADMIN_PORT=8091`, `API_PORT=8090`.
+
+Cổng 80/443 chỉ một bộ giữ được. Muốn mở web cho hai dự án trên cùng một máy thì cần một reverse
+proxy dùng chung, bộ này chưa làm sẵn.
+
+## Vận hành
+
+| Việc | Lệnh |
 |---|---|
-| `docker-compose.web.yml` | Web/app gọi vào qua HTTPS (cần tên miền) |
-| `docker-compose.sa.yml` | Functions cần gọi Auth hoặc Storage của Google |
+| Xem trạng thái | `docker compose ps` |
+| Xem nhật ký | `docker compose logs -f kord` |
+| Số liệu dữ liệu | `docker compose run --rm --entrypoint kor kord stats` |
+| Tắt (giữ dữ liệu) | `docker compose down` |
+| **Xoá sạch dữ liệu** | `docker compose down -v` |
 
-Dùng nhiều file thì thêm lần lượt: `-f docker-compose.yml -f docker-compose.web.yml ...`.
+**Sao lưu** (nên đặt lịch, và chép file ra máy khác):
 
-Trang quản trị: http://localhost:8081, user `admin`. Chỉ mở trên máy chạy Docker
-(máy ở xa: `ssh -L 8081:127.0.0.1:8081 user@may-chu`). Đừng mở ra internet.
+```bash
+docker compose exec -T postgres pg_dump -U kor --clean --if-exists -f /tmp/backup.sql kor
+docker compose cp postgres:/tmp/backup.sql backup.sql
+```
 
-## Cloud Functions
-| Loại | Chạy ở |
+**Khôi phục** (ghi đè dữ liệu hiện tại):
+
+```bash
+docker compose stop kord admin api triggers
+docker compose cp backup.sql postgres:/tmp/restore.sql
+docker compose exec -T postgres psql -U kor -d kor -v ON_ERROR_STOP=1 -f /tmp/restore.sql
+docker compose start kord admin api triggers
+```
+
+Bỏ tên service nào bạn không chạy. Có dùng Caddy thì thêm `caddy` vào cả hai lệnh `stop` và `start`.
+
+**Lấy bản Kor mới của tác giả:**
+
+```bash
+git remote add upstream https://github.com/omelas-tech/kor.git
+git fetch upstream
+git merge upstream/main
+```
+
+## Lỗi hay gặp
+
+| Thấy | Nguyên nhân và cách xử lý |
 |---|---|
-| `onDocument*`, `onSchedule` | service `triggers` |
-| `onRequest`, `onCall` | service `https`, đường dẫn `/<tên hàm>` |
-| Auth, Storage, Pub/Sub trigger | chưa hỗ trợ |
+| `dat PROJECT_ID trong .env` | Chưa điền `.env` |
+| Trang quản trị trống | Sai `PROJECT_ID` hoặc `FIRESTORE_DATABASE` |
+| `port is already allocated` | Đổi `KOR_PORT`, `ADMIN_PORT`, `API_PORT` |
+| `no servable functions selected` | Không có trigger hay lịch hẹn: đừng chạy `triggers` |
+| Trigger không chạy ngay sau khi khởi động | Đợi vài giây. Ghi trước lúc đăng ký xong không kích hoạt |
+| `permission-denied` ở web | Chưa đặt `RULES_FILE`, hoặc Kor chặn chặt hơn (xem bước 1) |
+| Lỗi CORS | `WEB_ORIGINS` phải đúng địa chỉ web, gồm cả `https://` |
+| Không có chứng chỉ HTTPS | Tên miền chưa trỏ đúng, hoặc cổng 80/443 bị chặn: `docker compose logs caddy` |
+| Đổi `POSTGRES_PASSWORD` xong không kết nối được | Mật khẩu cũ vẫn nằm trong dữ liệu. Đặt lại như cũ |
 
-Web gọi callable: `getFunctions(app, "https://<API_DOMAIN>")`.
-Firestore: `initializeFirestore(app, { host: "<FIRESTORE_DOMAIN>", ssl: true }, "<database>")`.
-Nếu web có Content-Security-Policy, thêm hai tên miền này vào `connect-src`.
+## Bảo mật
 
-## Chép dữ liệu từ Firestore
-`kor import` và `kor verify` nhận `-database <tên>` nếu dự án dùng database đặt tên riêng.
+- Cổng của Kor (6565) **không có xác thực**. Compose chỉ mở nó trên `127.0.0.1`, đừng mở rộng.
+- Trang quản trị không có HTTPS, chỉ mở trên máy chạy Docker. Ở xa thì đi qua SSH:
+  `ssh -L 8081:127.0.0.1:8081 user@may-chu`
+- Đừng commit `.env`, `secrets/`, dữ liệu hay rules của dự án vào repo này (repo đang public).
 
-## Giới hạn
-- Đăng nhập vẫn qua Firebase Auth. Storage vẫn ở Google.
-- Mỗi bộ Kor phục vụ một project và một file rules.
-- Code functions đọc Firestore thì đọc từ Kor, mọi database. Nếu còn cần đọc
-  Firestore thật của Google thì phải sửa code (xem chế độ `--hybrid` trong `docs/functions.md`).
+## Đã kiểm tới đâu
 
-## Đã thử tới đâu
-Trang quản trị và host functions đã thử với emulator Firestore của Google.
-Code Go được CI của repo kiểm. Bộ Docker Compose chưa chạy thật lần nào.
+GitHub Actions dựng cả bộ và chạy [`smoke/run.sh`](smoke/run.sh) mỗi lần push:
+trang quản trị (database đặt tên riêng), `onRequest`, `onCall`, trigger, realtime trên trình duyệt
+qua HTTPS, rules chặn đúng, `recursiveDelete`, index, sao lưu và khôi phục.
+
+**Chưa kiểm:** đăng nhập thật bằng Firebase Auth với bộ này, service account, `kor import` từ
+Firestore thật, tên miền thật, máy Windows/Mac, tải nặng.
