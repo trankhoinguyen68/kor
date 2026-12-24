@@ -9,3 +9,7 @@
 firebase-debug.log
 firestore-debug.log
 ui-debug.log
+
+# selfhost
+.env
+node_modules/

@@ -1,16 +1,31 @@
-# Kor quick start: a Firestore-compatible server on PostgreSQL.
-#
-#   docker compose up
-#   FIRESTORE_EMULATOR_HOST=localhost:6565 ./your-existing-app
-#
-# Data persists in the `kor-pgdata` volume. This compose file is for local
-# use — kord has no auth; do not publish port 6565 beyond localhost.
+# Kor + PostgreSQL + trang quản trị, và Cloud Functions (profile "functions").
+#   docker compose up -d --build
+#   docker compose --profile functions up -d --build
+x-functions: &functions
+  profiles: ["functions"]
+  build:
+    context: .
+    dockerfile: selfhost/functions.Dockerfile
+    additional_contexts:
+      userfns: ${FUNCTIONS_DIR:-./selfhost/example-functions}
+  restart: unless-stopped
+  env_file:
+    - path: ${FUNCTIONS_DIR:-./selfhost/example-functions}/.env
+      required: false
+  environment:
+    FIRESTORE_EMULATOR_HOST: kord:6565
+    PROJECT_ID: ${PROJECT_ID:?dat PROJECT_ID trong .env}
+    GCLOUD_PROJECT: ${PROJECT_ID}
+  depends_on:
+    - kord
+
 services:
   postgres:
     image: postgres:16-alpine
+    restart: unless-stopped
     environment:
       POSTGRES_USER: kor
-      POSTGRES_PASSWORD: kor
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?dat POSTGRES_PASSWORD trong .env}
       POSTGRES_DB: kor
     volumes:
       - kor-pgdata:/var/lib/postgresql/data
@@ -22,15 +37,48 @@ services:
 
   kord:
     build: .
+    restart: unless-stopped
     environment:
-      KORD_PG_DSN: postgres://kor:kor@postgres:5432/kor
+      KORD_PG_DSN: postgres://kor:${POSTGRES_PASSWORD}@postgres:5432/kor?sslmode=disable
+      # Hai cổng này không có xác thực. Trong mạng Docker các service gọi được,
+      # ra ngoài chỉ mở trên 127.0.0.1 của máy chủ (6565). Đừng mở rộng hơn.
       KORD_LISTEN: 0.0.0.0:6565
-      KORD_LOG: info
+      KORD_METRICS: 0.0.0.0:6566
+      KORD_ALLOW_PUBLIC_BIND: "1"
     ports:
       - "127.0.0.1:6565:6565"
     depends_on:
       postgres:
         condition: service_healthy
 
+  admin:
+    build: ./selfhost/admin
+    restart: unless-stopped
+    environment:
+      FIRESTORE_EMULATOR_HOST: kord:6565
+      PROJECT_ID: ${PROJECT_ID:?dat PROJECT_ID trong .env}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?dat ADMIN_PASSWORD trong .env}
+    ports:
+      - "127.0.0.1:8081:8081"
+    depends_on:
+      - kord
+
+  # Trigger Firestore và onSchedule
+  triggers:
+    <<: *functions
+    command: >
+      node /app/kor/bin/kor-functions.js --source /app/user
+      --project ${PROJECT_ID} --feed http://kord:6566 --state /state/state.json
+    volumes:
+      - kor-fnstate:/state
+
+  # onCall và onRequest
+  https:
+    <<: *functions
+    command: node /app/https-host/server.js /app/user
+    ports:
+      - "127.0.0.1:8080:8080"
+
 volumes:
   kor-pgdata:
+  kor-fnstate:

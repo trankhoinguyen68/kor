@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="vi">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Kor Admin</title>
+<style>
+  body{font:14px system-ui,sans-serif;margin:0;color:#1f2328}
+  header{display:flex;gap:8px;padding:10px;border-bottom:1px solid #d0d7de;align-items:center}
+  header input{flex:1}
+  main{display:grid;grid-template-columns:280px 1fr;min-height:calc(100vh - 55px)}
+  nav{border-right:1px solid #d0d7de;padding:10px;overflow:auto}
+  section{padding:10px}
+  input,textarea,button{font:inherit;padding:6px;border:1px solid #d0d7de;border-radius:6px}
+  button{cursor:pointer;background:#f6f8fa}
+  textarea{width:100%;height:60vh;box-sizing:border-box;font-family:ui-monospace,monospace}
+  h3{font-size:12px;text-transform:uppercase;color:#656d76;margin:14px 0 4px}
+  a{display:block;padding:3px 0;color:#0969da;cursor:pointer;word-break:break-all}
+  #msg{padding:4px 0;min-height:18px}
+  .err{color:#cf222e}
+  @media (max-width:640px){main{grid-template-columns:1fr}nav{border-right:0}}
+</style>
+<header>
+  <b>Kor Admin</b>
+  <input id="path" placeholder="Đường dẫn: users hoặc users/abc (để trống = gốc)">
+  <button id="go">Mở</button>
+</header>
+<main>
+  <nav id="list"></nav>
+  <section>
+    <div id="msg"></div>
+    <div id="editor" hidden>
+      <h3 id="title"></h3>
+      <input id="newid" placeholder="ID (để trống = tự sinh)" hidden>
+      <textarea id="json" spellcheck="false"></textarea>
+      <button id="save">Lưu</button>
+      <button id="del">Xoá document</button>
+    </div>
+  </section>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+let current = null; // {path, version} khi sửa, {col} khi tạo mới
+
+function msg(text, isError) {
+  $('msg').textContent = text;
+  $('msg').className = isError ? 'err' : '';
+}
+
+async function call(method, url, body) {
+  const res = await fetch(url, {
+    method,
+    headers: { 'x-kor-admin': '1', 'content-type': 'application/json' },
+    body: body && JSON.stringify(body),
+  });
+  const out = await res.json().catch(() => ({ error: res.statusText }));
+  if (!res.ok) throw new Error(out.error);
+  return out;
+}
+
+const run = (fn) => async () => {
+  msg('');
+  try { await fn(); } catch (e) { msg(e.message, true); }
+};
+
+function el(tag, text, onclick) {
+  const node = document.createElement(tag);
+  node.textContent = text;
+  if (onclick) node.onclick = run(onclick);
+  $('list').append(node);
+  return node;
+}
+
+const enc = encodeURIComponent;
+const parentOf = (p) => p.split('/').slice(0, -1).join('/');
+
+async function open(path) {
+  path = path.trim().replace(/^\/+|\/+$/g, '');
+  $('path').value = path;
+  const parts = path ? path.split('/') : [];
+  $('list').replaceChildren();
+  $('editor').hidden = true;
+  current = null;
+  if (path) el('a', '← Lên một cấp', () => open(parentOf(path)));
+
+  if (parts.length % 2 === 1) return openCollection(path);
+
+  if (path) await openDoc(path);
+  const { collections } = await call('GET', '/api/collections' + (path ? '?doc=' + enc(path) : ''));
+  el('h3', path ? 'Subcollection' : 'Collection');
+  for (const c of collections) el('a', c, () => open(path ? path + '/' + c : c));
+  if (!collections.length) el('div', '(trống)');
+  el('button', '+ Collection mới', async () => {
+    const name = prompt('Tên collection mới');
+    if (name) await open(path ? path + '/' + name : name);
+  });
+}
+
+async function openCollection(col) {
+  el('button', '+ Document mới', async () => {
+    current = { col };
+    show('Document mới trong ' + col, '{\n  \n}', true);
+  });
+  el('h3', col);
+  const load = async (after) => {
+    const { ids, more } = await call('GET', `/api/docs?col=${enc(col)}` + (after ? `&after=${enc(after)}` : ''));
+    for (const id of ids) el('a', id, () => open(col + '/' + id));
+    if (!ids.length && !after) el('div', '(trống)');
+    if (more) {
+      const btn = el('button', 'Xem thêm', async () => { btn.remove(); await load(ids.at(-1)); });
+    }
+  };
+  await load();
+}
+
+function show(title, text, isNew) {
+  $('editor').hidden = false;
+  $('title').textContent = title;
+  $('json').value = text;
+  $('newid').hidden = !isNew;
+  $('newid').value = '';
+  $('del').hidden = isNew;
+}
+
+async function openDoc(path) {
+  const doc = await call('GET', '/api/doc?path=' + enc(path));
+  if (!doc.exists) return msg('Document này chưa có dữ liệu (có thể chỉ chứa subcollection)');
+  current = { path, version: doc.version };
+  show(path, JSON.stringify(doc.data, null, 2), false);
+}
+
+$('go').onclick = run(() => open($('path').value));
+$('path').onkeydown = (e) => { if (e.key === 'Enter') $('go').click(); };
+
+$('save').onclick = run(async () => {
+  let data;
+  try { data = JSON.parse($('json').value); } catch (e) { throw new Error('JSON sai: ' + e.message); }
+  const saved = current.col
+    ? await call('POST', '/api/doc?col=' + enc(current.col), { id: $('newid').value.trim(), data })
+    : await call('PUT', '/api/doc?path=' + enc(current.path), { data, version: current.version });
+  await open(saved.path);
+  msg('Đã lưu');
+});
+
+$('del').onclick = run(async () => {
+  const path = current.path;
+  if (!confirm(`Xoá ${path}? Subcollection bên trong không bị xoá.`)) return;
+  await call('DELETE', '/api/doc?path=' + enc(path));
+  await open(parentOf(path));
+  msg('Đã xoá ' + path);
+});
+
+run(() => open(''))();
+</script>
+</html>

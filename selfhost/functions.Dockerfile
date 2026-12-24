@@ -1,0 +1,17 @@
+# Một image cho cả hai: trigger/lịch hẹn (kor-functions) và onCall/onRequest.
+# "userfns" là thư mục functions của dự án, khai báo trong docker-compose.yml.
+FROM node:22-alpine
+WORKDIR /app/user
+COPY --from=userfns . .
+# Cài lại trong container, rồi build nếu là TypeScript.
+RUN rm -rf node_modules \
+ && if [ -f package-lock.json ]; then npm ci; else npm install; fi \
+ && npm run build --if-present \
+ && npm prune --omit=dev
+COPY functions/package*.json /app/kor/
+COPY functions/bin /app/kor/bin
+COPY functions/lib /app/kor/lib
+COPY selfhost/https-host/package*.json selfhost/https-host/server.js /app/https-host/
+RUN cd /app/https-host && npm ci --omit=dev && mkdir /state && chown node /state
+ENV KOR_DISCOVER=/app/kor/lib/discover
+USER node

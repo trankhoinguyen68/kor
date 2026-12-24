@@ -1,0 +1,32 @@
+# Cho web/app gọi vào qua HTTPS. Cần tên miền trỏ về máy này, mở cổng 80 và 443.
+#   docker compose -f docker-compose.yml -f docker-compose.web.yml --profile functions up -d --build
+services:
+  kord:
+    environment:
+      KORD_PROJECT: ${PROJECT_ID}
+      KORD_CLIENT_LISTEN: 127.0.0.1:6567
+      KORD_CLIENT_WEB_LISTEN: 127.0.0.1:6568
+      KORD_CLIENT_WEB_ORIGINS: ${WEB_ORIGINS:?dat WEB_ORIGINS trong .env}
+      KORD_RULES: /etc/kor/firestore.rules
+    volumes:
+      - ${RULES_FILE:-./selfhost/firestore.rules}:/etc/kor/firestore.rules:ro
+    ports:
+      - "80:80"
+      - "443:443"
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    # Dùng chung mạng với kord để gọi được các cổng 127.0.0.1 của nó.
+    network_mode: service:kord
+    environment:
+      FIRESTORE_DOMAIN: ${FIRESTORE_DOMAIN:?dat FIRESTORE_DOMAIN trong .env}
+      API_DOMAIN: ${API_DOMAIN:?dat API_DOMAIN trong .env}
+    volumes:
+      - ./selfhost/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+    depends_on:
+      - kord
+
+volumes:
+  caddy-data:

@@ -1,0 +1,11 @@
+{$FIRESTORE_DOMAIN} {
+	@web path /v1/* /google.firestore.v1.Firestore/*/channel*
+	reverse_proxy @web 127.0.0.1:6568 {
+		flush_interval -1
+	}
+	reverse_proxy h2c://127.0.0.1:6567
+}
+
+{$API_DOMAIN} {
+	reverse_proxy https:8080
+}
