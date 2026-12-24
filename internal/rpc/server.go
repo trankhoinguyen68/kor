@@ -83,7 +83,20 @@ func (s *Server) BeginTransaction(ctx context.Context, req *pb.BeginTransactionR
 			return nil, err
 		}
 	}
-	return &pb.BeginTransactionResponse{Transaction: s.store.BeginTxn()}, nil
+	return &pb.BeginTransactionResponse{Transaction: s.beginTxn(req.GetOptions())}, nil
+}
+
+// beginTxn starts a transaction. Only trusted callers may hold locks: on the
+// client endpoint a stranger could otherwise stall other people's writes.
+func (s *Server) beginTxn(opts *pb.TransactionOptions) []byte {
+	switch {
+	case s.sec != nil:
+		return s.store.BeginUnlockedTxn()
+	case len(opts.GetReadWrite().GetRetryTransaction()) > 0:
+		return s.store.BeginRetryTxn()
+	default:
+		return s.store.BeginTxn()
+	}
 }
 
 // Rollback discards a transaction.
@@ -113,7 +126,7 @@ func (s *Server) RunQuery(req *pb.RunQueryRequest, stream pb.Firestore_RunQueryS
 	// be asked for here and goes back on the first response.
 	var newTxn []byte
 	if req.GetNewTransaction() != nil {
-		newTxn = s.store.BeginTxn()
+		newTxn = s.beginTxn(req.GetNewTransaction())
 		txnID = newTxn
 	}
 	readTime := timestamppb.New(time.Now().UTC().Truncate(time.Microsecond))
@@ -184,7 +197,7 @@ func (s *Server) RunAggregationQuery(req *pb.RunAggregationQueryRequest, stream 
 	}
 	var newTxn []byte
 	if req.GetNewTransaction() != nil {
-		newTxn = s.store.BeginTxn()
+		newTxn = s.beginTxn(req.GetNewTransaction())
 		txnID = newTxn
 	}
 	var n int64
@@ -245,7 +258,7 @@ func (s *Server) GetDocument(ctx context.Context, req *pb.GetDocumentRequest) (*
 			return nil, err
 		}
 	}
-	docs, err := s.store.GetDocuments(ctx, []string{req.GetName()})
+	docs, err := s.getDocuments(ctx, req.GetTransaction(), []string{req.GetName()})
 	if err != nil {
 		return nil, err
 	}
@@ -253,19 +266,19 @@ func (s *Server) GetDocument(ctx context.Context, req *pb.GetDocumentRequest) (*
 	if s.sec != nil && !s.sec.canGet(ctx, s.store, caller, req.GetName(), doc, rules.NewBudget(10)) {
 		return nil, errDenied
 	}
-	if txn := req.GetTransaction(); len(txn) > 0 {
-		var readAt time.Time // zero records "missing at read time"
-		if ok {
-			readAt = doc.UpdateTime
-		}
-		if err := s.store.RecordTxnReads(txn, map[string]time.Time{req.GetName(): readAt}); err != nil {
-			return nil, err
-		}
-	}
 	if !ok {
 		return nil, status.Errorf(codes.NotFound, "document not found: %s", req.GetName())
 	}
 	return docProto(doc)
+}
+
+// getDocuments reads documents, as part of a transaction when txnID is set.
+func (s *Server) getDocuments(ctx context.Context, txnID []byte, names []string) (map[string]*store.Doc, error) {
+	if len(txnID) == 0 {
+		return s.store.GetDocuments(ctx, names)
+	}
+	s.store.LockTxnReads(ctx, txnID, names)
+	return s.store.TxnGet(ctx, txnID, names)
 }
 
 // BatchGetDocuments streams found/missing results for the requested names,
@@ -277,7 +290,7 @@ func (s *Server) BatchGetDocuments(req *pb.BatchGetDocumentsRequest, stream pb.F
 	txnID := req.GetTransaction()
 	var newTxn []byte
 	if req.GetNewTransaction() != nil {
-		newTxn = s.store.BeginTxn()
+		newTxn = s.beginTxn(req.GetNewTransaction())
 		txnID = newTxn
 	}
 
@@ -293,7 +306,7 @@ func (s *Server) BatchGetDocuments(req *pb.BatchGetDocumentsRequest, stream pb.F
 			}
 		}
 	}
-	docs, err := s.store.GetDocuments(stream.Context(), req.GetDocuments())
+	docs, err := s.getDocuments(stream.Context(), txnID, req.GetDocuments())
 	if err != nil {
 		return err
 	}
@@ -309,20 +322,6 @@ func (s *Server) BatchGetDocuments(req *pb.BatchGetDocumentsRequest, stream pb.F
 			if !s.sec.canGet(stream.Context(), s.store, caller, name, docs[name], b) {
 				return errDenied
 			}
-		}
-	}
-
-	if len(txnID) > 0 {
-		reads := make(map[string]time.Time, len(req.GetDocuments()))
-		for _, name := range req.GetDocuments() {
-			var readAt time.Time // zero = missing at read time
-			if doc, ok := docs[name]; ok {
-				readAt = doc.UpdateTime
-			}
-			reads[name] = readAt
-		}
-		if err := s.store.RecordTxnReads(txnID, reads); err != nil {
-			return err
 		}
 	}
 

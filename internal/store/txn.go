@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"crypto/rand"
+	"maps"
 	"sync"
 	"time"
 
@@ -24,16 +25,32 @@ type txnEntry struct {
 	reads   map[string]time.Time // doc name -> update_time at read (zero = missing)
 	queries []queryRead
 	created time.Time
+	mode    lockMode
+	reading sync.Mutex // one read at a time (txnread.go)
 }
+
+// lockMode says which of its reads a transaction locks (doclocks.go).
+type lockMode int
+
+const (
+	lockContended lockMode = iota // documents that recently caused a conflict
+	lockAll                       // a retry: everything it reads
+	lockNone                      // an untrusted caller
+)
 
 type txnRegistry struct {
 	mu sync.Mutex
 	m  map[string]*txnEntry
 }
 
-func (r *txnRegistry) begin() []byte {
+func newID() []byte {
 	id := make([]byte, 16)
 	_, _ = rand.Read(id)
+	return id
+}
+
+func (r *txnRegistry) begin(mode lockMode) (id []byte, expired []string) {
+	id = newID()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.m == nil {
@@ -45,10 +62,11 @@ func (r *txnRegistry) begin() []byte {
 	for k, e := range r.m {
 		if now.Sub(e.created) > txnTTL {
 			delete(r.m, k)
+			expired = append(expired, k)
 		}
 	}
-	r.m[string(id)] = &txnEntry{reads: map[string]time.Time{}, created: now}
-	return id
+	r.m[string(id)] = &txnEntry{reads: map[string]time.Time{}, created: now, mode: mode}
+	return id, expired
 }
 
 func (r *txnRegistry) record(id []byte, reads map[string]time.Time) error {
@@ -65,6 +83,41 @@ func (r *txnRegistry) record(id []byte, reads map[string]time.Time) error {
 		}
 	}
 	return nil
+}
+
+func (r *txnRegistry) get(id []byte) (*txnEntry, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	e, ok := r.m[string(id)]
+	if !ok {
+		return nil, status.Error(codes.InvalidArgument, "unknown or expired transaction")
+	}
+	return e, nil
+}
+
+// versions is every document the transaction has seen, directly or as the
+// result of a query, at the version it saw.
+func (r *txnRegistry) versions(e *txnEntry) map[string]time.Time {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	seen := maps.Clone(e.reads)
+	for _, q := range e.queries {
+		for _, d := range q.docs {
+			if _, ok := seen[d.name]; !ok {
+				seen[d.name] = d.updated
+			}
+		}
+	}
+	return seen
+}
+
+func (r *txnRegistry) mode(id []byte) lockMode {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if e, ok := r.m[string(id)]; ok {
+		return e.mode
+	}
+	return lockNone
 }
 
 func (r *txnRegistry) take(id []byte) (*txnEntry, error) {
@@ -85,15 +138,40 @@ func (r *txnRegistry) drop(id []byte) {
 }
 
 // BeginTxn starts a transaction and returns its opaque id.
-func (s *Store) BeginTxn() []byte { return s.txns.begin() }
+func (s *Store) BeginTxn() []byte { return s.begin(lockContended) }
 
-// RecordTxnReads notes the versions observed by transactional reads.
-func (s *Store) RecordTxnReads(id []byte, reads map[string]time.Time) error {
-	return s.txns.record(id, reads)
+// BeginRetryTxn starts a transaction that replaces an aborted one: it locks
+// the documents it reads, so it cannot lose the same race again.
+func (s *Store) BeginRetryTxn() []byte { return s.begin(lockAll) }
+
+// BeginUnlockedTxn starts a transaction that never makes others wait, for
+// callers who are not trusted to.
+func (s *Store) BeginUnlockedTxn() []byte { return s.begin(lockNone) }
+
+func (s *Store) begin(mode lockMode) []byte {
+	id, expired := s.txns.begin(mode)
+	for _, owner := range expired {
+		s.locks.release(owner)
+	}
+	return id
+}
+
+// LockTxnReads queues for the names the transaction has to lock. Call it before
+// reading them.
+func (s *Store) LockTxnReads(ctx context.Context, id []byte, names []string) {
+	switch s.txns.mode(id) {
+	case lockAll:
+		s.lockNames(ctx, string(id), names)
+	case lockContended:
+		s.lockNames(ctx, string(id), s.locks.contended(names))
+	}
 }
 
 // RollbackTxn discards a transaction.
-func (s *Store) RollbackTxn(id []byte) { s.txns.drop(id) }
+func (s *Store) RollbackTxn(id []byte) {
+	s.txns.drop(id)
+	s.locks.release(string(id))
+}
 
 // CommitTxn atomically verifies the transaction's reads and applies writes.
 // Version drift returns ABORTED, which Firestore SDKs retry automatically.
@@ -107,6 +185,8 @@ func (s *Store) CommitTxnGuarded(ctx context.Context, id []byte, ws []*pb.Write,
 	if err != nil {
 		return nil, time.Time{}, err
 	}
+	defer s.locks.release(string(id))
+	s.lockWrites(ctx, string(id), ws)
 	extraLocks := make([]string, 0, len(e.reads))
 	for name := range e.reads {
 		extraLocks = append(extraLocks, name)

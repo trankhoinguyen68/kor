@@ -29,6 +29,7 @@ var migrationsFS embed.FS
 type Store struct {
 	Pool    *pgxpool.Pool
 	txns    txnRegistry
+	locks   docLocks
 	indexes indexRegistry
 	// indexedQueries counts queries served from index_entries. See
 	// IndexedQueries: registered and actually-used are different claims.
@@ -236,13 +237,16 @@ func scanDocs(rows pgx.Rows) (map[string]*Doc, error) {
 // observe the effects of earlier ones (required by SDKs that pair an update
 // with a separate transform write for the same document).
 func (s *Store) Commit(ctx context.Context, ws []*pb.Write) ([]*pb.WriteResult, time.Time, error) {
-	return s.applyCommit(ctx, ws, nil, nil, nil, nil)
+	return s.CommitGuarded(ctx, ws, nil)
 }
 
 // CommitGuarded is Commit with a guard that may veto the batch (security
 // rules). The guard runs inside the commit's transaction, after the writes
 // are applied in memory and before anything persists.
 func (s *Store) CommitGuarded(ctx context.Context, ws []*pb.Write, guard Guard) ([]*pb.WriteResult, time.Time, error) {
+	owner := string(newID())
+	defer s.locks.release(owner)
+	s.lockWrites(ctx, owner, ws)
 	return s.applyCommit(ctx, ws, nil, nil, nil, guard)
 }
 
@@ -379,6 +383,7 @@ func (s *Store) applyCommit(ctx context.Context, ws []*pb.Write, extraLocks []st
 			current = doc.UpdateTime
 		}
 		if !current.Equal(want) {
+			s.locks.conflict(name)
 			return nil, time.Time{}, status.Errorf(codes.Aborted,
 				"transaction contention on %s: read version %v, current %v", name, want, current)
 		}

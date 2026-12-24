@@ -83,6 +83,9 @@ production application's full API test suite passing against Kor unchanged):
   read-version verification at commit under row + advisory locks — exact
   under contention, including concurrent create-if-absent races; conflicts
   return `ABORTED` so SDK `RunTransaction` retries transparently
+- **Transactions under contention** read a consistent view and queue on documents
+  that keep conflicting, instead of losing attempt after attempt.
+- **`ListDocuments`** (`listDocuments()`), and a stable field order on reads.
 - **Queries and `count()` inside transactions** (server SDKs): the commit runs
   each query again under a collection lock and aborts if the answer changed
 - `Commit`, `BatchWrite`, `BatchGetDocuments`, `GetDocument`,

@@ -63,15 +63,17 @@ func (s *Store) RunTxnQuery(ctx context.Context, id []byte, q *query.Query, yiel
 	}
 	var docs []*Doc
 	read := queryRead{q: q}
-	if err := s.runQuery(ctx, s.Pool, q, func(d *Doc) error {
-		docs = append(docs, d)
-		read.docs = append(read.docs, docVersion{d.Name, d.UpdateTime})
-		return nil
+	if err := s.txnView(ctx, id, func(tx pgx.Tx) error {
+		if err := s.runQuery(ctx, tx, q, func(d *Doc) error {
+			docs = append(docs, d)
+			read.docs = append(read.docs, docVersion{d.Name, d.UpdateTime})
+			return nil
+		}); err != nil {
+			return err
+		}
+		// Recorded before any result leaves, so a commit can never miss it.
+		return s.txns.recordQuery(id, read)
 	}); err != nil {
-		return err
-	}
-	// Recorded before any result leaves, so a commit can never miss it.
-	if err := s.txns.recordQuery(id, read); err != nil {
 		return err
 	}
 	for _, d := range docs {
@@ -90,11 +92,15 @@ func (s *Store) RunTxnCount(ctx context.Context, id []byte, q *query.Query, upTo
 	if err := checkTxnQuery(q); err != nil {
 		return 0, err
 	}
-	n, err := s.RunCount(ctx, q, upTo)
-	if err != nil {
-		return 0, err
-	}
-	return n, s.txns.recordQuery(id, queryRead{q: q, count: true, upTo: upTo, n: n})
+	var n int64
+	err := s.txnView(ctx, id, func(tx pgx.Tx) error {
+		var err error
+		if n, err = s.runCount(ctx, tx, q, upTo); err != nil {
+			return err
+		}
+		return s.txns.recordQuery(id, queryRead{q: q, count: true, upTo: upTo, n: n})
+	})
+	return n, err
 }
 
 // verifyQueries runs every recorded query again inside the commit's
