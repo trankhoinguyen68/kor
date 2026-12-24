@@ -102,7 +102,8 @@ chạy trên dữ liệu cũ.
 ### 1. Rules
 
 Lấy `firestore.rules` của dự án (Firebase Console → Firestore → Rules), đặt `RULES_FILE` trỏ tới nó.
-Sửa file thì Kor tự nạp lại sau khoảng 5 giây.
+Sửa file thì Kor tự nạp lại sau khoảng 5 giây (không thấy đổi thì
+`docker compose restart kord caddy`).
 
 - Một bộ Kor dùng **một** file rules cho mọi database của project.
 - Kor có thể **chặn chặt hơn** Firestore với query lọc theo khoảng (`<`, `>`) mà rules cũng kiểm
@@ -189,7 +190,9 @@ const functions = getFunctions(app, "https://api.example.com");
 
 - Web có **Content-Security-Policy** thì thêm hai tên miền vào `connect-src`.
 - Android/iOS/Flutter: đặt `host` của Firestore, xem [docs/security.md](../docs/security.md).
-- Web vẫn để ở Firebase Hosting được, chỉ phần dữ liệu và functions về máy bạn.
+- Web vẫn để ở Firebase Hosting được, chỉ phần dữ liệu và functions về máy bạn. Riêng `rewrites`
+  tới function (kiểu `/api/**`) không trỏ sang server ngoài được: web phải gọi thẳng `API_DOMAIN`
+  (hàm cần bật CORS, cookie thành khác site), hoặc chuyển cả web về chạy sau Caddy.
 
 ## Nhiều dự án trên một máy
 
@@ -250,6 +253,7 @@ git merge upstream/main
 | `no servable functions selected` | Không có trigger hay lịch hẹn: đừng chạy `triggers` |
 | Trigger không chạy ngay sau khi khởi động | Đợi vài giây. Ghi trước lúc đăng ký xong không kích hoạt |
 | `permission-denied` ở web | Chưa đặt `RULES_FILE`, hoặc Kor chặn chặt hơn (xem bước 1) |
+| Web mất kết nối sau khi `kord` khởi động lại | Caddy dùng chung mạng với `kord`: `docker compose restart caddy` |
 | Lỗi CORS | `WEB_ORIGINS` phải đúng địa chỉ web, gồm cả `https://` |
 | Không có chứng chỉ HTTPS | Tên miền chưa trỏ đúng, hoặc cổng 80/443 bị chặn: `docker compose logs caddy` |
 | Đổi `POSTGRES_PASSWORD` xong không kết nối được | Mật khẩu cũ vẫn nằm trong dữ liệu. Đặt lại như cũ |
