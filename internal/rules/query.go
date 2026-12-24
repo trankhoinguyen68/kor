@@ -45,8 +45,9 @@ func (m *symMap) field(k string) (any, bool) {
 // symList is an array known only to contain one value.
 type symList struct{ contains any }
 
-// symResource is the document a query might return.
-type symResource struct{ data *symMap }
+// symResource is the document a query might return. data is a *symMap, or a
+// plain map after AbsentUnpinned.
+type symResource struct{ data any }
 
 // QueryRequest builds the list request for a query. collectionPath is the
 // rules path of the query's parent (".../documents" or ".../documents/a/x").
@@ -76,6 +77,35 @@ func QueryRequest(q *query.Query, auth map[string]any, now time.Time) *Request {
 		Method: "list", Path: path, segs: segs, Auth: auth, Time: now,
 		Resource: &symResource{data: data}, Query: qm,
 	}
+}
+
+// AbsentUnpinned changes a query request to read resource.data the way the
+// Firestore emulator does: the fields the query pins are all there is. So
+// !('secret' in resource.data) and get('hidden', false) == false hold for an
+// unfiltered query. That no longer proves anything about the results: the
+// caller must check every returned document, and must not use it where there
+// are none to check (count()).
+func (r *Request) AbsentUnpinned() {
+	if s, ok := r.Resource.(*symResource); ok {
+		if m, ok := s.data.(*symMap); ok {
+			r.Resource = &symResource{data: m.closed()}
+		}
+	}
+}
+
+// closed is m with everything unknown about it taken to be absent.
+func (m *symMap) closed() map[string]any {
+	out := make(map[string]any, len(m.known)+len(m.contains))
+	for k, v := range m.contains {
+		out[k] = &symList{contains: v}
+	}
+	for k, v := range m.known {
+		if sub, ok := v.(*symMap); ok {
+			v = sub.closed()
+		}
+		out[k] = v
+	}
+	return out
 }
 
 // pin records the constraints every result of a conjunction satisfies.

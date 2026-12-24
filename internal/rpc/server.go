@@ -174,7 +174,7 @@ func (s *Server) RunAggregationQuery(req *pb.RunAggregationQueryRequest, stream 
 	var q *query.Query
 	var err error
 	if s.sec != nil {
-		_, q, err = s.authorizeQuery(stream.Context(), req.GetParent(), saq.GetStructuredQuery())
+		_, q, err = s.authorizeQuery(stream.Context(), req.GetParent(), saq.GetStructuredQuery(), false)
 	} else {
 		q, err = query.Parse(req.GetParent(), saq.GetStructuredQuery())
 	}
@@ -397,7 +397,7 @@ func statusProto(err error) *rpcstatus.Status {
 // runs, and every result re-checked before any is sent.
 func (s *Server) runQuerySecured(req *pb.RunQueryRequest, stream pb.Firestore_RunQueryServer) error {
 	ctx := stream.Context()
-	caller, q, err := s.authorizeQuery(ctx, req.GetParent(), req.GetStructuredQuery())
+	caller, q, err := s.authorizeQuery(ctx, req.GetParent(), req.GetStructuredQuery(), true)
 	if err != nil {
 		return err
 	}

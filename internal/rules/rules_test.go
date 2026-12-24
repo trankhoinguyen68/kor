@@ -313,3 +313,53 @@ func TestParseErrors(t *testing.T) {
 		}
 	}
 }
+
+func TestQueryAbsentUnpinned(t *testing.T) {
+	rs, err := Parse(`rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /a/{id} { allow list: if !resource.data.keys().hasAny(['cost']); }
+    match /b/{id} { allow list: if resource.data.get('hidden', false) == false; }
+    match /c/{id} { allow list: if resource.data.owner == 'x'; }
+  }
+}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decide := func(coll string, absent bool, where *pb.StructuredQuery_Filter) bool {
+		q, err := query.Parse("projects/p/databases/(default)/documents", &pb.StructuredQuery{
+			From: []*pb.StructuredQuery_CollectionSelector{{CollectionId: coll}}, Where: where})
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := QueryRequest(q, nil, time.Now())
+		if absent {
+			req.AbsentUnpinned()
+		}
+		return rs.Evaluate(context.Background(), req, nil).Allowed
+	}
+	eq := func(field string) *pb.StructuredQuery_Filter {
+		return &pb.StructuredQuery_Filter{FilterType: &pb.StructuredQuery_Filter_FieldFilter{FieldFilter: &pb.StructuredQuery_FieldFilter{
+			Field: &pb.StructuredQuery_FieldReference{FieldPath: field}, Op: pb.StructuredQuery_FieldFilter_EQUAL,
+			Value: &pb.Value{ValueType: &pb.Value_IntegerValue{IntegerValue: 1}}}}}
+	}
+	for _, c := range []struct {
+		coll            string
+		where           *pb.StructuredQuery_Filter
+		strict, relaxed bool
+	}{
+		{"a", nil, false, true},
+		{"a", eq("cost"), false, false}, // pinned, so present
+		{"a", eq("other"), false, true},
+		{"b", nil, false, true},
+		{"b", eq("hidden"), false, false},
+		{"c", nil, false, false}, // reading an absent field is an error
+	} {
+		if got := decide(c.coll, false, c.where); got != c.strict {
+			t.Errorf("%s %v strict: %v", c.coll, c.where, got)
+		}
+		if got := decide(c.coll, true, c.where); got != c.relaxed {
+			t.Errorf("%s %v relaxed: %v", c.coll, c.where, got)
+		}
+	}
+}

@@ -31,7 +31,7 @@ func TestServeClientRefusesUnsafeConfigs(t *testing.T) {
 		"rules that do not parse":  {"127.0.0.1:0", bad, "p", "", false, ""},
 	}
 	for name, c := range cases {
-		stop, err := serveClient(context.Background(), log, trusted, c.addr, c.rules, c.project, c.cert, c.cert, c.unsigned)
+		stop, err := serveClient(context.Background(), log, trusted, c.addr, c.rules, c.project, c.cert, c.cert, c.unsigned, false)
 		if err == nil {
 			stop()
 			t.Errorf("%s: started", name)
@@ -41,7 +41,7 @@ func TestServeClientRefusesUnsafeConfigs(t *testing.T) {
 			t.Errorf("%s: err %q, want it to mention %q", name, err, c.want)
 		}
 	}
-	stop, err := serveClient(context.Background(), log, trusted, "127.0.0.1:0", good, "p", "", "", true)
+	stop, err := serveClient(context.Background(), log, trusted, "127.0.0.1:0", good, "p", "", "", true, false)
 	if err != nil {
 		t.Fatalf("loopback test config: %v", err)
 	}

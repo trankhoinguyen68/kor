@@ -206,7 +206,7 @@ func (l *listener) addTarget(ctx context.Context, pt *pb.Target) error {
 	l.removeTarget(id) // re-adding an id replaces it
 	if sec := l.srv.sec; sec != nil {
 		if wt.q != nil {
-			if sec.checkName(wt.q.Parent) != nil || !sec.canList(ctx, l.srv.store, l.caller, wt.q) {
+			if sec.checkName(wt.q.Parent) != nil || !sec.canList(ctx, l.srv.store, l.caller, wt.q, true) {
 				return l.deny(id)
 			}
 		} else {

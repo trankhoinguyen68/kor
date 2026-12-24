@@ -8,6 +8,7 @@ services:
       KORD_CLIENT_WEB_LISTEN: 127.0.0.1:6568
       KORD_CLIENT_WEB_ORIGINS: ${WEB_ORIGINS:?dat WEB_ORIGINS trong .env}
       KORD_RULES: /etc/kor/firestore.rules
+      KORD_RULES_LIST_ABSENT_FIELDS: ${RULES_LIST_ABSENT_FIELDS:-}
     volumes:
       - ${RULES_FILE:-./selfhost/firestore.rules}:/etc/kor/firestore.rules:ro
     ports:

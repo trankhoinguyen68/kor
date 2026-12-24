@@ -32,6 +32,8 @@ type security struct {
 	// refused: an ID token is only valid for its own project.
 	prefix string
 	log    *slog.Logger
+	// listAbsent: see Server.SetListAbsentFields.
+	listAbsent atomic.Bool
 }
 
 var rulesDecisions = promauto.NewCounterVec(prometheus.CounterOpts{
@@ -54,6 +56,18 @@ func NewClient(trusted *Server, rs *rules.Ruleset, v *auth.Verifier, project str
 func (s *Server) SetRules(rs *rules.Ruleset) {
 	if s.sec != nil && rs != nil {
 		s.sec.rules.Store(rs)
+	}
+}
+
+// SetListAbsentFields makes a client endpoint accept the queries the Firestore
+// emulator accepts under conditions such as !resource.data.keys().hasAny([..]):
+// fields the query does not filter on count as absent. Unlike the emulator,
+// every returned document must still pass the rule, so a forbidden one is never
+// delivered; a caller can however learn from the denial that the results
+// include one. count() is not relaxed. Off by default.
+func (s *Server) SetListAbsentFields(on bool) {
+	if s.sec != nil {
+		s.sec.listAbsent.Store(on)
 	}
 }
 
@@ -182,17 +196,21 @@ func (sec *security) canGet(ctx context.Context, st *store.Store, a map[string]a
 	return sec.decide(ctx, req, b)
 }
 
-// canList decides a query (symbolically: see rules/query.go).
-func (sec *security) canList(ctx context.Context, st *store.Store, a map[string]any, q *query.Query) bool {
+// canList decides a query (symbolically: see rules/query.go). checked says the
+// caller will run canListDoc on every result before delivering it.
+func (sec *security) canList(ctx context.Context, st *store.Store, a map[string]any, q *query.Query, checked bool) bool {
 	req := rules.QueryRequest(q, a, time.Now().UTC())
+	if checked && sec.listAbsent.Load() {
+		req.AbsentUnpinned()
+	}
 	req.Docs = storeDocs{st: st, prefix: sec.projectPrefix()}
 	return sec.decide(ctx, req, rules.NewBudget(10))
 }
 
 // canListDoc is the per-document second check on a query's results. The
 // symbolic check already proved the rule for every document the query can
-// return; this re-checks each one concretely, so a gap in that proof can
-// only ever deny, never leak.
+// return (unless SetListAbsentFields relaxed it); this re-checks each one
+// concretely, so a gap in that proof can only ever deny, never leak.
 func (sec *security) canListDoc(ctx context.Context, st *store.Store, a map[string]any, q *query.Query, doc *store.Doc) bool {
 	req := rules.DocRequest("list", doc.Name, a, time.Now().UTC(), resourceOf(doc), nil,
 		storeDocs{st: st, prefix: sec.projectPrefix()})
@@ -231,7 +249,7 @@ func (sec *security) guard(a map[string]any) store.Guard {
 }
 
 // authorizeQuery is the shared front of RunQuery and RunAggregationQuery.
-func (s *Server) authorizeQuery(ctx context.Context, parent string, sq *pb.StructuredQuery) (map[string]any, *query.Query, error) {
+func (s *Server) authorizeQuery(ctx context.Context, parent string, sq *pb.StructuredQuery, checked bool) (map[string]any, *query.Query, error) {
 	a, _, err := s.sec.identity(ctx)
 	if err != nil {
 		return nil, nil, err
@@ -248,7 +266,7 @@ func (s *Server) authorizeQuery(ctx context.Context, parent string, sq *pb.Struc
 	if q.CollectionID == "" {
 		return nil, nil, errDenied
 	}
-	if !s.sec.canList(ctx, s.store, a, q) {
+	if !s.sec.canList(ctx, s.store, a, q, checked) {
 		return nil, nil, errDenied
 	}
 	return a, q, nil

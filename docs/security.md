@@ -143,6 +143,22 @@ Every document a query returns is also checked on its own before any is
 sent. If one fails (which would mean the query proof had a gap), the query is
 denied and kord logs a warning.
 
+#### Conditions on absent fields
+
+`allow list: if !resource.data.keys().hasAny(['cost'])`, `!('private' in
+resource.data)` or `resource.data.get('hidden', false) == false` cannot be
+proven from a query that does not filter on the field, so kord denies it. The
+Firestore emulator (seen with v1.19.8) allows such a query and returns every
+matching document, including ones with the field.
+
+`-rules-list-absent-fields` (`KORD_RULES_LIST_ABSENT_FIELDS=1`) lets these
+queries through the first check, reading unfiltered fields as absent. The
+per-document check below still applies, so a document the rule rejects is
+never returned: one in the results denies the whole query. The cost is that
+the denial is observable: with range filters a caller can probe values in
+documents they cannot read. Enable it only if the listed collections are not
+meant to hold such documents. `count()` is not relaxed.
+
 ### Realtime
 
 A listener is checked when its target is added. Afterwards, every document

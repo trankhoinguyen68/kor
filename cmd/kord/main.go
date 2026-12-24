@@ -59,6 +59,8 @@ func main() {
 		"address for the browser transports (Firestore REST + WebChannel), HTTP/1.1 on loopback behind a TLS proxy. Forwards to -client-listen. Empty = disabled")
 	webOrigins := flag.String("client-web-origins", os.Getenv("KORD_CLIENT_WEB_ORIGINS"),
 		"comma-separated browser origins allowed to call -client-web-listen (e.g. https://example.com)")
+	absentFields := flag.Bool("rules-list-absent-fields", os.Getenv("KORD_RULES_LIST_ABSENT_FIELDS") == "1",
+		"client endpoint: in queries, rules see resource.data fields the query does not filter on as absent (as the Firestore emulator does); results are still checked one by one")
 	unsigned := flag.Bool("accept-unsigned-test-tokens", false,
 		"TESTS ONLY: accept unsigned (alg none) ID tokens, as the Firebase emulators issue. Anyone can then act as any user. Requires a loopback -client-listen")
 	flag.Parse()
@@ -173,7 +175,7 @@ func main() {
 	trusted.Register(g)
 
 	if *clientListen != "" {
-		stopClient, err := serveClient(ctx, log, trusted, *clientListen, *rulesFile, *project, *tlsCert, *tlsKey, *unsigned)
+		stopClient, err := serveClient(ctx, log, trusted, *clientListen, *rulesFile, *project, *tlsCert, *tlsKey, *unsigned, *absentFields)
 		if err != nil {
 			log.Error("refusing to start the client endpoint", "err", err)
 			os.Exit(2)
@@ -263,7 +265,7 @@ func isLoopbackHost(host string) bool {
 // serveClient starts the authenticated client endpoint on its own listener.
 // It shares the store and change hub with the trusted endpoint but is a
 // separate gRPC server, so nothing reachable on it bypasses the rules.
-func serveClient(ctx context.Context, log *slog.Logger, trusted *rpc.Server, addr, rulesFile, project, cert, key string, unsigned bool) (func(), error) {
+func serveClient(ctx context.Context, log *slog.Logger, trusted *rpc.Server, addr, rulesFile, project, cert, key string, unsigned, absentFields bool) (func(), error) {
 	if rulesFile == "" || project == "" {
 		return nil, fmt.Errorf("-client-listen needs -rules and -project")
 	}
@@ -285,6 +287,7 @@ func serveClient(ctx context.Context, log *slog.Logger, trusted *rpc.Server, add
 		log.Warn("CLIENT ENDPOINT ACCEPTS UNSIGNED TOKENS — any caller can claim any identity (tests only)")
 	}
 	client := rpc.NewClient(trusted, rs, auth.New(project, nil, opts...), project, log)
+	client.SetListAbsentFields(absentFields)
 
 	sopts := []grpc.ServerOption{
 		grpc.UnaryInterceptor(rpc.UnaryLogging(log)),

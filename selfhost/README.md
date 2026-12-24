@@ -84,6 +84,7 @@ Trên PowerShell dùng `curl.exe` thay cho `curl`.
 | `FIRESTORE_DOMAIN`, `API_DOMAIN` | khi mở web | Hai tên miền |
 | `WEB_ORIGINS` | khi mở web | Địa chỉ web được gọi vào, cách nhau bằng dấu phẩy, không có `/` cuối |
 | `RULES_FILE` | | File `firestore.rules`. Mặc định khoá hết |
+| `RULES_LIST_ABSENT_FIELDS` | | `1` để query danh sách được chấp nhận như emulator Firestore (xem bước 1) |
 | `KOR_PORT`, `ADMIN_PORT`, `API_PORT` | | Đổi cổng trên máy (6565, 8081, 8080) |
 
 **Gõ lệnh ngắn hơn:** thêm vào `.env` rồi chỉ cần `docker compose up -d --build`:
@@ -110,6 +111,12 @@ Sửa file thì Kor tự nạp lại sau khoảng 5 giây (không thấy đổi 
 - Một bộ Kor dùng **một** file rules cho mọi database của project.
 - Kor có thể **chặn chặt hơn** Firestore với query lọc theo khoảng (`<`, `>`) mà rules cũng kiểm
   field đó. Thử kỹ các màn hình có danh sách. Chi tiết: [docs/security.md](../docs/security.md).
+- Rules kiểu `allow list: if !resource.data.keys().hasAny(['giaVon'])` (cấm theo field, query không
+  lọc field đó): mặc định Kor **từ chối**, emulator Firestore thì cho qua. Đặt
+  `RULES_LIST_ABSENT_FIELDS=1` để Kor cho qua, với điều kiện **mọi tài liệu trả về đều đạt rule**
+  (emulator trả cả tài liệu có field cấm). Đổi lại, người gọi có thể suy ra từ việc bị từ chối rằng
+  kết quả có tài liệu bị cấm, và lọc theo khoảng để dò giá trị của nó. Chỉ bật khi collection đó
+  không chứa tài liệu có field cấm. `count()` vẫn bị chặn như cũ.
 
 ### 2. Index (cho nhanh, không bắt buộc)
 
