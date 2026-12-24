@@ -1,5 +1,7 @@
 # Kor
 
+> Fork để tự chạy bằng Docker, kèm trang quản trị và host cho `onCall`/`onRequest`: xem [selfhost/README.md](selfhost/README.md).
+
 [![ci](https://github.com/omelas-tech/kor/actions/workflows/ci.yml/badge.svg)](https://github.com/omelas-tech/kor/actions/workflows/ci.yml)
 [![license](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
