@@ -16,13 +16,13 @@ import (
 // served at latest-committed state while recording (doc, update_time); Commit
 // re-locks every read and written document with SELECT ... FOR UPDATE,
 // verifies the recorded versions are unchanged, and applies the writes — or
-// returns ABORTED so the SDK's RunTransaction retries. This is serializable
-// for point-read transactions; queries inside transactions are rejected
-// upstream until predicate validation exists.
+// returns ABORTED so the SDK's RunTransaction retries. Queries are validated
+// by running them again under a collection lock (txnquery.go).
 const txnTTL = 5 * time.Minute
 
 type txnEntry struct {
 	reads   map[string]time.Time // doc name -> update_time at read (zero = missing)
+	queries []queryRead
 	created time.Time
 }
 
@@ -111,5 +111,5 @@ func (s *Store) CommitTxnGuarded(ctx context.Context, id []byte, ws []*pb.Write,
 	for name := range e.reads {
 		extraLocks = append(extraLocks, name)
 	}
-	return s.applyCommit(ctx, ws, extraLocks, e.reads, guard)
+	return s.applyCommit(ctx, ws, extraLocks, e.reads, e.queries, guard)
 }

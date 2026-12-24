@@ -94,34 +94,55 @@ func (s *Server) Rollback(ctx context.Context, req *pb.RollbackRequest) (*emptyp
 
 // RunQuery executes a structured query and streams results.
 func (s *Server) RunQuery(req *pb.RunQueryRequest, stream pb.Firestore_RunQueryServer) error {
-	if req.GetTransaction() != nil || req.GetNewTransaction() != nil || req.GetReadTime() != nil {
-		// Point-read transactions only, by design — see internal/store/txn.go.
-		return status.Error(codes.Unimplemented, "kor: queries inside transactions are not supported")
+	if req.GetReadTime() != nil {
+		return status.Error(codes.Unimplemented, "kor: read-time reads not implemented yet")
 	}
+	txnID := req.GetTransaction()
 	if s.sec != nil {
+		// Client SDKs never query inside a transaction.
+		if len(txnID) > 0 || req.GetNewTransaction() != nil {
+			return status.Error(codes.Unimplemented, "kor: queries inside transactions are not supported on the client endpoint")
+		}
 		return s.runQuerySecured(req, stream)
 	}
 	q, err := query.Parse(req.GetParent(), req.GetStructuredQuery())
 	if err != nil {
 		return err
 	}
+	// The server SDKs open a transaction with its first read, so the id can
+	// be asked for here and goes back on the first response.
+	var newTxn []byte
+	if req.GetNewTransaction() != nil {
+		newTxn = s.store.BeginTxn()
+		txnID = newTxn
+	}
 	readTime := timestamppb.New(time.Now().UTC().Truncate(time.Microsecond))
 	sent := 0
-	err = s.store.RunQuery(stream.Context(), q, func(doc *store.Doc) error {
+	run := s.store.RunQuery
+	if len(txnID) > 0 {
+		run = func(ctx context.Context, q *query.Query, yield func(*store.Doc) error) error {
+			return s.store.RunTxnQuery(ctx, txnID, q, yield)
+		}
+	}
+	err = run(stream.Context(), q, func(doc *store.Doc) error {
 		d, err := docProto(doc)
 		if err != nil {
 			return err
 		}
 		d.Fields = q.ResultFields(d.Fields, doc.Distance)
+		resp := &pb.RunQueryResponse{Document: d, ReadTime: readTime}
+		if sent == 0 {
+			resp.Transaction = newTxn
+		}
 		sent++
-		return stream.Send(&pb.RunQueryResponse{Document: d, ReadTime: readTime})
+		return stream.Send(resp)
 	})
 	if err != nil {
 		return err
 	}
 	if sent == 0 {
 		// Empty result: a document-less response carries the read time.
-		return stream.Send(&pb.RunQueryResponse{ReadTime: readTime})
+		return stream.Send(&pb.RunQueryResponse{ReadTime: readTime, Transaction: newTxn})
 	}
 	return nil
 }
@@ -129,8 +150,12 @@ func (s *Server) RunQuery(req *pb.RunQueryRequest, stream pb.Firestore_RunQueryS
 // RunAggregationQuery supports count() (with up_to); sum/avg return
 // UNIMPLEMENTED until a consumer exists.
 func (s *Server) RunAggregationQuery(req *pb.RunAggregationQueryRequest, stream pb.Firestore_RunAggregationQueryServer) error {
-	if req.GetTransaction() != nil || req.GetNewTransaction() != nil || req.GetReadTime() != nil {
-		return status.Error(codes.Unimplemented, "kor: aggregations inside transactions are not supported")
+	if req.GetReadTime() != nil {
+		return status.Error(codes.Unimplemented, "kor: read-time reads not implemented yet")
+	}
+	txnID := req.GetTransaction()
+	if s.sec != nil && (len(txnID) > 0 || req.GetNewTransaction() != nil) {
+		return status.Error(codes.Unimplemented, "kor: aggregations inside transactions are not supported on the client endpoint")
 	}
 	saq := req.GetStructuredAggregationQuery()
 	var q *query.Query
@@ -157,7 +182,17 @@ func (s *Server) RunAggregationQuery(req *pb.RunAggregationQueryRequest, stream 
 			}
 		}
 	}
-	n, err := s.store.RunCount(stream.Context(), q, upTo)
+	var newTxn []byte
+	if req.GetNewTransaction() != nil {
+		newTxn = s.store.BeginTxn()
+		txnID = newTxn
+	}
+	var n int64
+	if len(txnID) > 0 {
+		n, err = s.store.RunTxnCount(stream.Context(), txnID, q, upTo)
+	} else {
+		n, err = s.store.RunCount(stream.Context(), q, upTo)
+	}
 	if err != nil {
 		return err
 	}
@@ -166,8 +201,9 @@ func (s *Server) RunAggregationQuery(req *pb.RunAggregationQueryRequest, stream 
 		fields[alias] = &pb.Value{ValueType: &pb.Value_IntegerValue{IntegerValue: n}}
 	}
 	return stream.Send(&pb.RunAggregationQueryResponse{
-		Result:   &pb.AggregationResult{AggregateFields: fields},
-		ReadTime: timestamppb.New(time.Now().UTC().Truncate(time.Microsecond)),
+		Result:      &pb.AggregationResult{AggregateFields: fields},
+		ReadTime:    timestamppb.New(time.Now().UTC().Truncate(time.Microsecond)),
+		Transaction: newTxn,
 	})
 }
 

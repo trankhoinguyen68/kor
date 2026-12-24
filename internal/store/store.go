@@ -196,6 +196,7 @@ func (s *Store) GetDocuments(ctx context.Context, names []string) (map[string]*D
 // querier is a pool or a transaction.
 type querier interface {
 	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
 }
 
 func getDocuments(ctx context.Context, db querier, names []string) (map[string]*Doc, error) {
@@ -229,14 +230,14 @@ func scanDocs(rows pgx.Rows) (map[string]*Doc, error) {
 // observe the effects of earlier ones (required by SDKs that pair an update
 // with a separate transform write for the same document).
 func (s *Store) Commit(ctx context.Context, ws []*pb.Write) ([]*pb.WriteResult, time.Time, error) {
-	return s.applyCommit(ctx, ws, nil, nil, nil)
+	return s.applyCommit(ctx, ws, nil, nil, nil, nil)
 }
 
 // CommitGuarded is Commit with a guard that may veto the batch (security
 // rules). The guard runs inside the commit's transaction, after the writes
 // are applied in memory and before anything persists.
 func (s *Store) CommitGuarded(ctx context.Context, ws []*pb.Write, guard Guard) ([]*pb.WriteResult, time.Time, error) {
-	return s.applyCommit(ctx, ws, nil, nil, guard)
+	return s.applyCommit(ctx, ws, nil, nil, nil, guard)
 }
 
 // GuardDoc is one document a commit touches. Before and After are nil when
@@ -288,10 +289,11 @@ func stateDoc(st *writes.DocState) *Doc {
 	return &Doc{Name: st.Name, Fields: st.Fields, CreateTime: st.CreateTime, UpdateTime: st.UpdateTime}
 }
 
-// applyCommit is the shared core of Commit and CommitTxn: lock the union of
-// write targets and extraLocks in canonical order, verify recorded read
-// versions (ABORTED on drift), apply writes, persist.
-func (s *Store) applyCommit(ctx context.Context, ws []*pb.Write, extraLocks []string, verify map[string]time.Time, guard Guard) ([]*pb.WriteResult, time.Time, error) {
+// applyCommit is the shared core of Commit and CommitTxn: lock the collections
+// involved, then the union of write targets and extraLocks, each in canonical
+// order, verify recorded read versions and query results (ABORTED on drift),
+// apply writes, persist.
+func (s *Store) applyCommit(ctx context.Context, ws []*pb.Write, extraLocks []string, verify map[string]time.Time, queries []queryRead, guard Guard) ([]*pb.WriteResult, time.Time, error) {
 	commitTime := time.Now().UTC().Truncate(time.Microsecond)
 
 	// Collect and lock target documents in canonical order (deadlock safety).
@@ -326,6 +328,21 @@ func (s *Store) applyCommit(ctx context.Context, ws []*pb.Write, extraLocks []st
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	// Collection locks come before any document lock, in every commit, so the
+	// two levels cannot deadlock. Writers share them; a commit that has to
+	// re-check a query takes its collection exclusively, which keeps documents
+	// from appearing in the result between the check and the commit.
+	locks := collectionLocks{}
+	for _, name := range targets {
+		locks.add(paths[name].CollectionID, false)
+	}
+	for _, r := range queries {
+		locks.add(r.q.CollectionID, true)
+	}
+	if err := locks.acquire(ctx, tx); err != nil {
+		return nil, time.Time{}, err
+	}
+
 	// Row locks (FOR UPDATE) cannot cover documents that do not exist yet, so
 	// concurrent creates of the same name would race past version checks and
 	// preconditions. Transaction-scoped advisory locks on the (sorted) name
@@ -359,6 +376,9 @@ func (s *Store) applyCommit(ctx context.Context, ws []*pb.Write, extraLocks []st
 			return nil, time.Time{}, status.Errorf(codes.Aborted,
 				"transaction contention on %s: read version %v, current %v", name, want, current)
 		}
+	}
+	if err := s.verifyQueries(ctx, tx, queries); err != nil {
+		return nil, time.Time{}, err
 	}
 	for _, name := range targets {
 		if doc, ok := existing[name]; ok {

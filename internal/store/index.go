@@ -402,6 +402,12 @@ func (s *Store) DropCollection(ctx context.Context, collectionID string, batch i
 		if err != nil {
 			return total, err
 		}
+		locks := collectionLocks{}
+		locks.add(collectionID, false)
+		if err := locks.acquire(ctx, tx); err != nil {
+			_ = tx.Rollback(ctx)
+			return total, err
+		}
 		if _, err := tx.Exec(ctx, `DELETE FROM index_entries WHERE doc_name = ANY($1)`, names); err != nil {
 			_ = tx.Rollback(ctx)
 			return total, fmt.Errorf("store: drop index entries: %w", err)

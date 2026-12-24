@@ -9,6 +9,8 @@ import (
 	"time"
 
 	pb "cloud.google.com/go/firestore/apiv1/firestorepb"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/omelas-tech/kor/internal/index"
 	"github.com/omelas-tech/kor/internal/query"
@@ -30,6 +32,12 @@ func (s *Store) RunQuery(ctx context.Context, q *query.Query, yield func(*Doc) e
 	if q.Nearest != nil {
 		return s.runNearest(ctx, q, yield)
 	}
+	return s.runQuery(ctx, s.Pool, q, yield)
+}
+
+// runQuery is RunQuery for everything but vector queries, reading through db:
+// the pool, or the transaction of a commit that is re-checking a query.
+func (s *Store) runQuery(ctx context.Context, db querier, q *query.Query, yield func(*Doc) error) error {
 	where, args, _ := s.narrow(q)
 
 	// A composite index serves this only if one exists, is backfilled, and
@@ -44,20 +52,20 @@ func (s *Store) RunQuery(ctx context.Context, q *query.Query, yield func(*Doc) e
 	// where both apply the index is strictly better.
 	if defs := s.indexes.forCollection(q.CollectionID); len(defs) > 0 {
 		if plan, ok := index.For(q, defs, s.indexes.readySet()); ok {
-			return s.runIndexed(ctx, q, plan, yield)
+			return s.runIndexed(ctx, db, q, plan, yield)
 		}
 	}
 	if dir, nameOnly := q.NameOnlyOrder(); nameOnly {
 		queryPath.WithLabelValues("name").Inc()
-		return s.runNameOrdered(ctx, q, where, args, dir, yield)
+		return s.runNameOrdered(ctx, db, q, where, args, dir, yield)
 	}
 	queryPath.WithLabelValues("general").Inc()
-	return s.runGeneral(ctx, q, where, args, yield)
+	return s.runGeneral(ctx, db, q, where, args, yield)
 }
 
 // runNameOrdered streams in __name__ order straight from Postgres — the
 // batch-scan fast path (OrderBy(DocumentID) + StartAfter + Limit).
-func (s *Store) runNameOrdered(ctx context.Context, q *query.Query, where string, args []any, dir query.Direction, yield func(*Doc) error) error {
+func (s *Store) runNameOrdered(ctx context.Context, db querier, q *query.Query, where string, args []any, dir query.Direction, yield func(*Doc) error) error {
 	order := "ASC"
 	cmpStart, cmpEnd := ">", "<"
 	if dir == query.Desc {
@@ -89,7 +97,7 @@ func (s *Store) runNameOrdered(ctx context.Context, q *query.Query, where string
 		sql += fmt.Sprintf(" LIMIT %d", q.Limit)
 	}
 
-	rows, err := s.Pool.Query(ctx, sql, args...)
+	rows, err := db.Query(ctx, sql, args...)
 	if err != nil {
 		return fmt.Errorf("store: query: %w", err)
 	}
@@ -130,8 +138,8 @@ func (s *Store) runNameOrdered(ctx context.Context, q *query.Query, where string
 // runGeneral loads candidates, then filters/sorts/paginates in Go. Composite
 // index_entries execution replaces this for hot query shapes later; the
 // semantics here are the reference implementation.
-func (s *Store) runGeneral(ctx context.Context, q *query.Query, where string, args []any, yield func(*Doc) error) error {
-	rows, err := s.Pool.Query(ctx,
+func (s *Store) runGeneral(ctx context.Context, db querier, q *query.Query, where string, args []any, yield func(*Doc) error) error {
+	rows, err := db.Query(ctx,
 		`SELECT `+docColumns+` FROM documents WHERE `+where, args...)
 	if err != nil {
 		return fmt.Errorf("store: query: %w", err)
@@ -186,13 +194,17 @@ func (s *Store) runGeneral(ctx context.Context, q *query.Query, where string, ar
 
 // RunCount executes the query counting matches, honoring limit and upTo.
 func (s *Store) RunCount(ctx context.Context, q *query.Query, upTo int64) (int64, error) {
+	return s.runCount(ctx, s.Pool, q, upTo)
+}
+
+func (s *Store) runCount(ctx context.Context, db querier, q *query.Query, upTo int64) (int64, error) {
 	// Filter-less, cursor-less counts (the "how many documents in this
 	// collection" shape) reduce exactly to SQL count(*) — no need to stream
 	// and decode every document.
 	if q.Nearest == nil && q.Where == nil && q.Start == nil && q.End == nil && q.Offset == 0 {
 		where, args := s.baseConditions(q)
 		var n int64
-		if err := s.Pool.QueryRow(ctx, `SELECT count(*) FROM documents WHERE `+where, args...).Scan(&n); err != nil {
+		if err := db.QueryRow(ctx, `SELECT count(*) FROM documents WHERE `+where, args...).Scan(&n); err != nil {
 			return 0, fmt.Errorf("store: count: %w", err)
 		}
 		if q.Limit >= 0 && n > int64(q.Limit) {
@@ -209,10 +221,16 @@ func (s *Store) RunCount(ctx context.Context, q *query.Query, upTo int64) (int64
 		bounded.Limit = int32(upTo)
 	}
 	var n int64
-	err := s.RunQuery(ctx, &bounded, func(*Doc) error {
+	count := func(*Doc) error {
 		n++
 		return nil
-	})
+	}
+	var err error
+	if bounded.Nearest != nil {
+		err = s.runNearest(ctx, &bounded, count)
+	} else {
+		err = s.runQuery(ctx, db, &bounded, count)
+	}
 	return n, err
 }
 
@@ -383,7 +401,7 @@ func scanDoc(rows interface {
 // error rather than silently skipped: dropping the document would turn a
 // planner bug into a quietly short result set, which is the failure mode this
 // whole design exists to avoid.
-func (s *Store) runIndexed(ctx context.Context, q *query.Query, plan *index.Plan, yield func(*Doc) error) error {
+func (s *Store) runIndexed(ctx context.Context, db querier, q *query.Query, plan *index.Plan, yield func(*Doc) error) error {
 	s.indexedQueries.Add(1)
 	queryPath.WithLabelValues("indexed").Inc()
 	if len(plan.Ranges) > 1 {
@@ -395,15 +413,7 @@ func (s *Store) runIndexed(ctx context.Context, q *query.Query, plan *index.Plan
 		queryPath.WithLabelValues("contains").Inc()
 	}
 
-	names, err := s.scanIndex(ctx, q, plan)
-	if err != nil {
-		return err
-	}
-	if len(names) == 0 {
-		return nil
-	}
-
-	docs, err := s.GetDocuments(ctx, names)
+	names, docs, err := s.fetchIndexed(ctx, db, q, plan)
 	if err != nil {
 		return err
 	}
@@ -430,6 +440,31 @@ func (s *Store) runIndexed(ctx context.Context, q *query.Query, plan *index.Plan
 	return nil
 }
 
+// fetchIndexed reads the page's names from the index and then its documents.
+// Those are separate statements, so from the pool they run in one repeatable
+// read snapshot: without it a write landing between them leaves an entry whose
+// document is gone, or no longer matches, and the query fails. A commit passing
+// its own transaction is already protected by the collection lock.
+func (s *Store) fetchIndexed(ctx context.Context, db querier, q *query.Query, plan *index.Plan) ([]string, map[string]*Doc, error) {
+	if pool, ok := db.(*pgxpool.Pool); ok {
+		tx, err := pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+		if err != nil {
+			return nil, nil, fmt.Errorf("store: index snapshot: %w", err)
+		}
+		defer func() { _ = tx.Rollback(ctx) }()
+		db = tx
+	}
+	names, err := s.scanIndex(ctx, db, q, plan)
+	if err != nil || len(names) == 0 {
+		return nil, nil, err
+	}
+	docs, err := getDocuments(ctx, db, names)
+	if err != nil {
+		return nil, nil, err
+	}
+	return names, docs, nil
+}
+
 // scanIndex returns the document names for a plan, already in query order and
 // already paged.
 //
@@ -437,13 +472,13 @@ func (s *Store) runIndexed(ctx context.Context, q *query.Query, plan *index.Plan
 // into Postgres. Several ranges — an `in` filter — cannot: each range sits in a
 // different part of the index, so their union is not contiguous and Postgres
 // cannot order across them by key. The merge happens here instead.
-func (s *Store) scanIndex(ctx context.Context, q *query.Query, plan *index.Plan) ([]string, error) {
+func (s *Store) scanIndex(ctx context.Context, db querier, q *query.Query, plan *index.Plan) ([]string, error) {
 	switch len(plan.Ranges) {
 	case 0:
 		return nil, nil
 	case 1:
 		r := plan.Ranges[0]
-		rows, err := s.scanRange(ctx, plan, r, q.Limit, q.Offset)
+		rows, err := s.scanRange(ctx, db, plan, r, q.Limit, q.Offset)
 		if err != nil {
 			return nil, err
 		}
@@ -469,7 +504,7 @@ func (s *Store) scanIndex(ctx context.Context, q *query.Query, plan *index.Plan)
 	// where the real cost is.
 	streams := make([][]indexRow, 0, len(plan.Ranges))
 	for _, r := range plan.Ranges {
-		rows, err := s.scanRange(ctx, plan, r, perRange, 0)
+		rows, err := s.scanRange(ctx, db, plan, r, perRange, 0)
 		if err != nil {
 			return nil, err
 		}
@@ -487,7 +522,7 @@ type indexRow struct {
 	suffix []byte
 }
 
-func (s *Store) scanRange(ctx context.Context, plan *index.Plan, r index.Range, limit, offset int32) ([]indexRow, error) {
+func (s *Store) scanRange(ctx context.Context, db querier, plan *index.Plan, r index.Range, limit, offset int32) ([]indexRow, error) {
 	order := "ASC"
 	if plan.Reversed {
 		order = "DESC"
@@ -512,7 +547,7 @@ func (s *Store) scanRange(ctx context.Context, plan *index.Plan, r index.Range, 
 		sql += fmt.Sprintf(" OFFSET $%d", len(args))
 	}
 
-	rows, err := s.Pool.Query(ctx, sql, args...)
+	rows, err := db.Query(ctx, sql, args...)
 	if err != nil {
 		return nil, fmt.Errorf("store: index scan: %w", err)
 	}

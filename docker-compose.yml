@@ -39,7 +39,7 @@ services:
     build: .
     restart: unless-stopped
     environment:
-      KORD_PG_DSN: postgres://kor:${POSTGRES_PASSWORD}@postgres:5432/kor?sslmode=disable
+      KORD_PG_DSN: postgres://kor:${POSTGRES_PASSWORD}@postgres:5432/kor?sslmode=disable&pool_max_conns=20
       # Hai cổng này không có xác thực. Trong mạng Docker các service gọi được,
       # ra ngoài chỉ mở trên 127.0.0.1 của máy chủ (6565). Đừng mở rộng hơn.
       KORD_LISTEN: 0.0.0.0:6565
