@@ -85,6 +85,7 @@ Trên PowerShell dùng `curl.exe` thay cho `curl`.
 | `WEB_ORIGINS` | khi mở web | Địa chỉ web được gọi vào, cách nhau bằng dấu phẩy, không có `/` cuối |
 | `RULES_FILE` | | File `firestore.rules`. Mặc định khoá hết |
 | `RULES_LIST_ABSENT_FIELDS` | | `1` để query danh sách được chấp nhận như emulator Firestore (xem bước 1) |
+| `CHANGELOG_RETENTION` | | Giữ nhật ký thay đổi bao lâu. Mặc định `168h` (7 ngày), tối thiểu `1h`, `0` = giữ mãi. `triggers` tắt lâu hơn mức này sẽ sót sự kiện |
 | `KOR_PORT`, `ADMIN_PORT`, `API_PORT` | | Đổi cổng trên máy (6565, 8081, 8080) |
 
 **Gõ lệnh ngắn hơn:** thêm vào `.env` rồi chỉ cần `docker compose up -d --build`:
@@ -259,6 +260,18 @@ docker compose start kord admin api triggers
 
 Bỏ tên service nào bạn không chạy. Có dùng Caddy thì thêm `caddy` vào cả hai lệnh `stop` và `start`.
 
+**Khôi phục sang máy khác:** chép repo, `.env`, `secrets/` và `backup.sql` sang, bật riêng PostgreSQL rồi
+nạp dữ liệu **trước khi** bật phần còn lại:
+
+```bash
+docker compose up -d --wait postgres
+docker compose cp backup.sql postgres:/tmp/restore.sql
+docker compose exec -T postgres psql -U kor -d kor -v ON_ERROR_STOP=1 -f /tmp/restore.sql
+docker compose up -d --build
+```
+
+Trigger không chạy lại trên dữ liệu cũ. Sự kiện chưa xử lý xong lúc sao lưu thì không được chạy bù.
+
 **Lấy bản Kor mới của tác giả:**
 
 ```bash
@@ -294,7 +307,7 @@ git merge upstream/main
 GitHub Actions dựng cả bộ và chạy [`smoke/run.sh`](smoke/run.sh) mỗi lần push:
 trang quản trị (database đặt tên riêng), `onRequest`, `onCall`, trigger, realtime trên trình duyệt
 qua HTTPS, rules chặn đúng, IP người gọi, query trong transaction, `recursiveDelete`, lệnh chép cả
-database, index, sao lưu và khôi phục.
+database, index, sao lưu và khôi phục (cả sang một PostgreSQL mới).
 
 Đã chạy thử thêm (một lần, không nằm trong CI) với một ứng dụng thật có sẵn: hơn 150 test viết cho
 emulator Firestore cho kết quả **giống hệt** emulator 1.22.0 từng test một (bật

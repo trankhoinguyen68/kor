@@ -246,8 +246,8 @@ func (s *Store) loadVectorIndex(ctx context.Context, vi *vectorIndex) error {
 	var xid string
 	err = tx.QueryRow(ctx, `
 		SELECT xid::text, seq FROM changelog
-		WHERE xid < pg_snapshot_xmin(pg_current_snapshot())
-		ORDER BY xid DESC, seq DESC LIMIT 1`).Scan(&xid, &vi.cursor.Seq)
+		WHERE xid < `+feedLowWater+`
+		ORDER BY changelog.xid DESC, seq DESC LIMIT 1`).Scan(&xid, &vi.cursor.Seq)
 	if err != nil && err != pgx.ErrNoRows {
 		return fmt.Errorf("store: load vector index: %w", err)
 	}
@@ -353,10 +353,10 @@ type feedRow struct {
 // unread returns the changes visible in tx that the index has not applied.
 func (vi *vectorIndex) unread(ctx context.Context, tx pgx.Tx) ([]feedRow, error) {
 	rows, err := tx.Query(ctx, `
-		SELECT seq, xid::text, doc_name, xid < pg_snapshot_xmin(pg_current_snapshot())
+		SELECT seq, xid::text, doc_name, xid < `+feedLowWater+`
 		FROM changelog
 		WHERE collection_id = $1 AND (xid, seq) > ($2::text::xid8, $3::bigint)
-		ORDER BY xid, seq`,
+		ORDER BY changelog.xid, seq`,
 		vi.def.CollectionID, strconv.FormatUint(vi.cursor.XID, 10), vi.cursor.Seq)
 	if err != nil {
 		return nil, fmt.Errorf("store: read changes for vector index: %w", err)
@@ -426,8 +426,8 @@ func (vi *vectorIndex) settle(ctx context.Context, tx pgx.Tx) error {
 	err := tx.QueryRow(ctx, `
 		SELECT xid::text, seq FROM changelog
 		WHERE collection_id = $1 AND (xid, seq) > ($2::text::xid8, $3::bigint)
-		  AND xid < pg_snapshot_xmin(pg_current_snapshot())
-		ORDER BY xid DESC, seq DESC LIMIT 1`,
+		  AND xid < `+feedLowWater+`
+		ORDER BY changelog.xid DESC, seq DESC LIMIT 1`,
 		vi.def.CollectionID, strconv.FormatUint(vi.cursor.XID, 10), vi.cursor.Seq).Scan(&xid, &seq)
 	switch {
 	case err == pgx.ErrNoRows: // apply may have moved the cursor already

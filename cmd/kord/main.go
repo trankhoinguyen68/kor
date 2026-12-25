@@ -42,6 +42,13 @@ const indexReloadInterval = 30 * time.Second
 // for it. Queries apply what is left themselves, so this is about latency only.
 const vectorCatchUpInterval = 5 * time.Second
 
+// pruneInterval is how often events past -changelog-retention are deleted.
+const pruneInterval = time.Hour
+
+// drainTimeout is how long each endpoint lets requests in flight finish. Two
+// endpoints have to fit in the 10 s Docker waits before it kills the process.
+const drainTimeout = 3 * time.Second
+
 func main() {
 	listen := flag.String("listen", envOr("KORD_LISTEN", "127.0.0.1:6565"), "address to serve gRPC on")
 	dsn := flag.String("pg-dsn", os.Getenv("KORD_PG_DSN"), "PostgreSQL DSN (required)")
@@ -63,6 +70,8 @@ func main() {
 		"client endpoint: in queries, rules see resource.data fields the query does not filter on as absent (as the Firestore emulator does); results are still checked one by one")
 	unsigned := flag.Bool("accept-unsigned-test-tokens", false,
 		"TESTS ONLY: accept unsigned (alg none) ID tokens, as the Firebase emulators issue. Anyone can then act as any user. Requires a loopback -client-listen")
+	retention := flag.String("changelog-retention", envOr("KORD_CHANGELOG_RETENTION", "0"),
+		"delete change-feed events older than this (e.g. 168h; at least 1h). A trigger runtime that is down for longer misses events. 0 = keep everything")
 	flag.Parse()
 
 	var level slog.Level
@@ -72,6 +81,12 @@ func main() {
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
 	if *dsn == "" {
 		log.Error("missing -pg-dsn / KORD_PG_DSN")
+		os.Exit(2)
+	}
+
+	keepChanges, err := parseRetention(*retention)
+	if err != nil {
+		log.Error("bad -changelog-retention / KORD_CHANGELOG_RETENTION", "err", err)
 		os.Exit(2)
 	}
 
@@ -161,6 +176,25 @@ func main() {
 		}
 	}()
 
+	if keepChanges > 0 {
+		go func() {
+			t := time.NewTicker(pruneInterval)
+			defer t.Stop()
+			for {
+				if n, err := st.PruneChanges(ctx, keepChanges); err != nil && ctx.Err() == nil {
+					log.Warn("pruning the change feed", "err", err)
+				} else if n > 0 {
+					log.Info("change feed pruned", "events", n, "older_than", keepChanges)
+				}
+				select {
+				case <-ctx.Done():
+					return
+				case <-t.C:
+				}
+			}
+		}()
+	}
+
 	lis, err := net.Listen("tcp", *listen)
 	if err != nil {
 		log.Error("listen", "addr", *listen, "err", err)
@@ -204,7 +238,7 @@ func main() {
 	go func() {
 		<-ctx.Done()
 		log.Info("shutting down")
-		g.GracefulStop()
+		stopServer(g, drainTimeout)
 	}()
 
 	log.Info("kord serving", "addr", lis.Addr().String())
@@ -212,6 +246,26 @@ func main() {
 		log.Error("serve", "err", err)
 		os.Exit(1)
 	}
+}
+
+// stopServer lets requests finish, then closes what is left: a Listen stream
+// lasts until its client goes away, so waiting for all of them never ends.
+func stopServer(g *grpc.Server, wait time.Duration) {
+	t := time.AfterFunc(wait, g.Stop)
+	defer t.Stop()
+	g.GracefulStop()
+}
+
+// parseRetention reads -changelog-retention; 0 means keep everything.
+func parseRetention(v string) (time.Duration, error) {
+	d, err := time.ParseDuration(v)
+	if err != nil {
+		return 0, err
+	}
+	if d != 0 && d < store.MinChangeRetention {
+		return 0, fmt.Errorf("%s is shorter than the minimum, %s", d, store.MinChangeRetention)
+	}
+	return d, nil
 }
 
 func envOr(key, def string) string {
@@ -340,7 +394,7 @@ func serveClient(ctx context.Context, log *slog.Logger, trusted *rpc.Server, add
 		}
 	}()
 	log.Info("client endpoint serving", "addr", lis.Addr().String(), "project", project, "rules", rulesFile, "tls", cert != "")
-	return g.GracefulStop, nil
+	return func() { stopServer(g, drainTimeout) }, nil
 }
 
 func loadRules(path string) (*rules.Ruleset, time.Time, error) {

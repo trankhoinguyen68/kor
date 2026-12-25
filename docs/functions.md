@@ -71,6 +71,17 @@ feed. A handler without `retry` is attempted once.
 The feed itself never drops an event: it is read below the low-water mark of
 in-flight transactions (see `0004_changelog.sql`).
 
+**Retention.** The feed keeps every event until told otherwise. With
+`-changelog-retention 168h` (`KORD_CHANGELOG_RETENTION`; at least `1h`) kord
+deletes older events every hour. A runtime that was down for longer than that
+misses the deleted ones, so leave room for your longest outage.
+
+**Restoring a backup into another Postgres cluster** neither replays old events
+nor hides new ones: kord notices the move at startup and numbers new events
+after every cursor it ever handed out (see `0007_feed_epoch.sql`). Start kord on
+the restored database before the runtime reads from it. If the state file was
+kept, events in the backup that it had not handled yet are delivered.
+
 ## Schedules
 
 The scheduler wakes at each minute boundary and fires every function whose

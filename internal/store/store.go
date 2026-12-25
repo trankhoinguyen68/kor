@@ -100,6 +100,10 @@ func Open(ctx context.Context, dsn string) (*Store, error) {
 		pool.Close()
 		return nil, err
 	}
+	if err := s.checkFeedEpoch(ctx); err != nil {
+		pool.Close()
+		return nil, err
+	}
 	if _, err := s.LoadFeedImages(ctx); err != nil {
 		pool.Close()
 		return nil, err

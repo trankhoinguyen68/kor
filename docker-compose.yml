@@ -49,6 +49,8 @@ services:
       KORD_LISTEN: 0.0.0.0:6565
       KORD_METRICS: 0.0.0.0:6566
       KORD_ALLOW_PUBLIC_BIND: "1"
+      # Xoá nhật ký thay đổi cũ hơn mức này. Trigger tắt lâu hơn thì sót sự kiện.
+      KORD_CHANGELOG_RETENTION: ${CHANGELOG_RETENTION:-168h}
     ports:
       - "127.0.0.1:${KOR_PORT:-6565}:6565"
     depends_on:

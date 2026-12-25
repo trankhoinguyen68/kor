@@ -108,7 +108,23 @@ kor index apply -file /indexes.json -all
 kor index backfill
 kor index list
 
+notes() { dc exec -T api node -e '
+  const { initializeApp } = require("firebase-admin/app");
+  const { getFirestore, FieldValue } = require("firebase-admin/firestore");
+  initializeApp();
+  const db = getFirestore(), notes = db.collection("notes");
+  const triggered = async (id) => {
+    for (let i = 0; i < 60; i++) {
+      if ((await notes.doc(id).get()).get("length") === 3) return;
+      await new Promise((r) => setTimeout(r, 500));
+    }
+    throw new Error("trigger không chạy cho notes/" + id);
+  };
+  (async () => { '"$1"' })().then(() => process.exit(0), (e) => { console.error(e); process.exit(1); });
+'; }
+
 step "sao lưu và khôi phục"
+notes 'await notes.doc("cu").set({ text: "abc" }); await triggered("cu");'
 dc exec -T postgres pg_dump -U kor --clean --if-exists -f /tmp/backup.sql kor
 dc cp postgres:/tmp/backup.sql "$W/backup.sql"
 admin -X DELETE 'http://127.0.0.1:8081/api/doc?path=things/d1' >/dev/null
@@ -118,5 +134,23 @@ dc exec -T postgres psql -U kor -d kor -q -v ON_ERROR_STOP=1 -f /tmp/restore.sql
 dc start kord triggers api admin caddy
 for i in $(seq 1 30); do admin 'http://127.0.0.1:8081/api/doc?path=things/d1' 2>/dev/null | grep -q '"v":1' && break; sleep 2; done
 admin 'http://127.0.0.1:8081/api/doc?path=things/d1' | grep -q '"v":1'
+
+step "khôi phục sang PostgreSQL mới: trigger không chạy lại, và vẫn chạy cho dữ liệu mới"
+dc down -v
+dc up -d --wait postgres
+dc cp "$W/backup.sql" postgres:/tmp/restore.sql
+dc exec -T postgres psql -U kor -d kor -q -v ON_ERROR_STOP=1 -f /tmp/restore.sql >/dev/null
+dc up -d
+for i in $(seq 1 30); do dc logs triggers | grep -q 'kor-functions started' && break; sleep 2; done
+sleep 5
+# Bỏ dấu vết của trigger ở note cũ, rồi ghi đủ nhiều để số transaction vượt qua
+# mọi số trong bản sao lưu: trigger mà chạy lại thì "length" sẽ hiện ra.
+notes '
+  await notes.doc("cu").update({ length: FieldValue.delete() });
+  for (let i = 0; i < 1500; i++) await db.doc("dem/x").set({ i });
+  await notes.doc("moi").set({ text: "xyz" });
+  await triggered("moi");
+  if ((await notes.doc("cu").get()).get("length") !== undefined) throw new Error("trigger chạy lại trên dữ liệu cũ");
+'
 
 step "TẤT CẢ ĐỀU QUA"
