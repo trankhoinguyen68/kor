@@ -67,7 +67,12 @@ docker compose --profile functions up -d --build
 curl -X POST http://localhost:8080/addNote -H "Content-Type: application/json" -d '{"data":{"text":"xin chao"}}'
 ```
 
-Trên PowerShell dùng `curl.exe` thay cho `curl`.
+Trên Windows PowerShell thì dùng lệnh dưới đây. Đổi `curl` thành `curl.exe` là chưa đủ:
+PowerShell 5.1 làm mất dấu ngoặc kép trong JSON khi đưa cho `curl.exe`.
+
+```powershell
+Invoke-RestMethod -Method Post -Uri http://localhost:8080/addNote -ContentType "application/json" -Body '{"data":{"text":"xin chao"}}'
+```
 
 ## Cấu hình (`.env`)
 
@@ -129,6 +134,13 @@ docker compose run --rm --entrypoint kor kord index backfill
 ```
 
 Database đặt tên riêng thì thêm `--database <tên>` vào lệnh `firebase`.
+
+**Windows PowerShell 5.1:** dấu `>` ghi file dạng UTF-16, `kor index apply` không đọc được và báo
+`invalid character 'ÿ'`. Chạy lệnh `firebase` qua `cmd` để file giữ đúng bảng mã:
+
+```powershell
+cmd /c "firebase firestore:indexes --project <project> > firestore.indexes.json"
+```
 
 ### 3. Chép dữ liệu
 
