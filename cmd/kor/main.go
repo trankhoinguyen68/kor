@@ -4,6 +4,7 @@
 //	kor import -collection my_collection -project my-project -kor 127.0.0.1:6565 [-creds sa.json]
 //	kor export -collection my_collection -project my-project -kor 127.0.0.1:6565 [-creds sa.json] [-dry-run] [-rate 400]
 //	kor verify -collection my_collection -project my-project -kor 127.0.0.1:6565 [-creds sa.json] [-sample 0]
+//	kor <import|export|verify> -all -project my-project ...   the whole database
 //	kor mirror -project my-project -roots chats,comments -groups chats,messages,comments -state mirror.cursor
 //	kor bench  -collection my_collection -project my-project -pg-dsn postgres://... [-n 300]
 //	kor stats  -pg-dsn postgres://...
@@ -23,11 +24,14 @@ import (
 
 	"cloud.google.com/go/firestore"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"google.golang.org/api/iterator"
 	"google.golang.org/api/option"
 	"google.golang.org/genproto/googleapis/type/latlng"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
+
+	"github.com/omelas-tech/kor/internal/value"
 )
 
 func main() {
@@ -42,6 +46,10 @@ func main() {
 		}
 		runImport(os.Args[2:])
 	case "export":
+		if wantsAll(os.Args[2:]) {
+			runExportAll(os.Args[2:])
+			return
+		}
 		runExport(os.Args[2:])
 	case "verify":
 		if wantsAll(os.Args[2:]) {
@@ -59,13 +67,17 @@ func main() {
 		runBench(os.Args[2:])
 	case "mirror":
 		runMirror(os.Args[2:])
+	case "ttl":
+		runTTL(os.Args[2:])
+	case "health":
+		runHealth(os.Args[2:])
 	default:
 		usage()
 	}
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: kor <import|export|verify|mirror|stats|bench|index|drop> [flags]")
+	fmt.Fprintln(os.Stderr, "usage: kor <import|export|verify|mirror|stats|bench|index|ttl|drop|health> [flags]")
 	os.Exit(2)
 }
 
@@ -89,7 +101,7 @@ func runBench(args []string) {
 	}
 
 	ctx := context.Background()
-	conn, err := pgx.Connect(ctx, *dsn)
+	conn, err := pgConnect(ctx, *dsn)
 	if err != nil {
 		log.Fatalf("connect pg: %v", err)
 	}
@@ -301,35 +313,6 @@ func forEachDoc(ctx context.Context, src *firestore.Client, collection, startAft
 	}
 }
 
-// estimateSize approximates a document's encoded payload in bytes. It only has
-// to be good enough to keep a batch under a message-size cap, so it uses fixed
-// costs for scalars rather than encoding anything.
-func estimateSize(v any) int {
-	switch t := v.(type) {
-	case nil:
-		return 1
-	case string:
-		return len(t) + 2
-	case []byte:
-		return len(t) + 2
-	case map[string]any:
-		n := 2
-		for k, val := range t {
-			n += len(k) + 3 + estimateSize(val)
-		}
-		return n
-	case []any:
-		n := 2
-		for _, val := range t {
-			n += estimateSize(val) + 1
-		}
-		return n
-	default:
-		// numbers, bools, timestamps, refs, geopoints
-		return 16
-	}
-}
-
 // readPage streams one page, stopping early once pageBytes of payload have been
 // read.
 //
@@ -360,7 +343,7 @@ func readPage(ctx context.Context, q firestore.Query, fn func(*firestore.Documen
 		}
 		n++
 		last = snap.Ref.ID
-		bytes += estimateSize(snap.Data())
+		bytes += value.EstimateSize(snap.Data())
 		if bytes >= pageBytes {
 			return n, last, true, nil
 		}
@@ -407,9 +390,9 @@ func runImport(args []string) {
 	// Cap a commit by BOTH document count and estimated payload bytes. Count
 	// alone is not enough: collections vary by two orders of magnitude in doc
 	// size (a text cache averages ~1.5 KB/doc, a TMDB person mirror ~22 KB with
-	// a 640 KB tail), so a fixed 100-doc batch can build a >20 MB Commit that
-	// blows past gRPC's 4 MB default message limit and dies as a deadline. The
-	// byte cap keeps a commit well inside that regardless of collection shape.
+	// a 640 KB tail), so a fixed 100-doc batch can build a >20 MB Commit, more
+	// than kord takes in one message. The byte cap keeps a commit well inside
+	// that regardless of collection shape.
 	const (
 		batchSize  = 100
 		batchBytes = 2 << 20 // 2 MiB of estimated document payload
@@ -443,7 +426,7 @@ func runImport(args []string) {
 		data := snap.Data()
 		batch.Set(dst.Collection(cf.collection).Doc(snap.Ref.ID), data)
 		inBatch++
-		batchedBytes += estimateSize(data)
+		batchedBytes += value.EstimateSize(data)
 		imported++
 		lastInBatch = snap.Ref.ID
 		if inBatch >= batchSize || batchedBytes >= batchBytes {
@@ -462,6 +445,9 @@ func runImport(args []string) {
 	}
 	if err := flush(); err != nil {
 		log.Fatalf("final flush: %v", err)
+	}
+	if *stateFile != "" {
+		_ = os.Remove(*stateFile) // left behind, the next run would start from the end
 	}
 	log.Printf("DONE: imported %d docs from %s/%s in %s (source scanned %d)",
 		imported, cf.project, cf.collection, time.Since(start).Round(time.Second), total)
@@ -492,8 +478,8 @@ func importIDs(ctx context.Context, cf copyFlags, src, dst *firestore.Client, id
 			log.Fatalf("source GetAll: %v", err)
 		}
 		// Same byte cap as the full import: 100 refs of a wide mirror (TMDB
-		// movies ~24 KB, TV ~50 KB) build a Commit far past gRPC's 4 MB default
-		// and it dies as a deadline, not a size error.
+		// movies ~24 KB, TV ~50 KB) build a Commit past what kord takes in one
+		// message.
 		const batchBytes = 2 << 20
 		batch := dst.Batch()
 		n, batched := 0, 0
@@ -517,7 +503,7 @@ func importIDs(ctx context.Context, cf copyFlags, src, dst *firestore.Client, id
 			data := s.Data()
 			batch.Set(dst.Collection(cf.collection).Doc(s.Ref.ID), data)
 			n++
-			batched += estimateSize(data)
+			batched += value.EstimateSize(data)
 			if batched >= batchBytes {
 				flush()
 			}
@@ -607,7 +593,7 @@ func runStats(args []string) {
 		log.Fatal("stats: -pg-dsn required")
 	}
 	ctx := context.Background()
-	conn, err := pgx.Connect(ctx, *dsn)
+	conn, err := pgConnect(ctx, *dsn)
 	if err != nil {
 		log.Fatalf("connect: %v", err)
 	}
@@ -704,4 +690,14 @@ func equalFloats[T float32 | float64](a, b []T) bool {
 		}
 	}
 	return true
+}
+
+// pgConnect opens one connection with kord's DSN, whose pool_* settings only a
+// pool understands.
+func pgConnect(ctx context.Context, dsn string) (*pgx.Conn, error) {
+	cfg, err := pgxpool.ParseConfig(dsn)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.ConnectConfig(ctx, cfg.ConnConfig)
 }

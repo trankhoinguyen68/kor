@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"fmt"
+	"slices"
 	"testing"
 
 	pb "cloud.google.com/go/firestore/apiv1/firestorepb"
@@ -282,19 +283,11 @@ func TestDropCollectionRemovesOnlyItsOwnData(t *testing.T) {
 		t.Errorf("keeper index has %d entries, want 7", got)
 	}
 
-	var registry int
-	if err := s.Pool.QueryRow(ctx,
-		`SELECT count(*) FROM collections WHERE collection_id = 'doomed'`).Scan(&registry); err != nil {
+	ids, err := s.ListCollectionIDs(ctx, idxParent)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if registry != 0 {
-		t.Errorf("registry still lists the dropped collection (%d rows)", registry)
-	}
-	if err := s.Pool.QueryRow(ctx,
-		`SELECT count(*) FROM collections WHERE collection_id = 'keeper'`).Scan(&registry); err != nil {
-		t.Fatal(err)
-	}
-	if registry != 1 {
-		t.Errorf("keeper registry row = %d, want 1", registry)
+	if !slices.Equal(ids, []string{"keeper"}) {
+		t.Errorf("collections after the drop: %q, want only keeper", ids)
 	}
 }

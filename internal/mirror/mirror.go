@@ -44,6 +44,8 @@ import (
 
 	"cloud.google.com/go/firestore"
 	"google.golang.org/genproto/googleapis/type/latlng"
+
+	"github.com/omelas-tech/kor/internal/value"
 )
 
 // Config describes one mirror.
@@ -165,9 +167,16 @@ func (m *Mirror) followFirestore(ctx context.Context, group string) {
 				break
 			}
 			backoff = time.Second
-			if err := m.applyFromFirestore(ctx, snap.Changes); err != nil {
-				m.cfg.Log.Error("mirror: firestore → kor", "group", group, "err", err)
+			// The listener does not repeat a change, so one that is not applied
+			// is lost: keep trying. Applying it twice is harmless.
+			for {
+				err := m.applyFromFirestore(ctx, snap.Changes)
+				if err == nil || ctx.Err() != nil {
+					break
+				}
+				m.cfg.Log.Error("mirror: firestore → kor; trying again", "group", group, "err", err)
 				m.Stats.Errors.Add(1)
+				sleep(ctx, 2*time.Second)
 			}
 			if first {
 				first = false
@@ -249,6 +258,13 @@ func (m *Mirror) startCursor(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("mirror: feed head: %w", err)
 	}
 	m.cfg.Log.Info("mirror: starting kor feed at head", "cursor", head.Cursor)
+	// Saved now: stopped before the first change, the next start must not begin
+	// at a later head and skip what was written in between.
+	if m.cfg.StateFile != "" {
+		if err := os.WriteFile(m.cfg.StateFile, []byte(head.Cursor), 0o644); err != nil {
+			return "", fmt.Errorf("mirror: save cursor: %w", err)
+		}
+	}
 	return head.Cursor, nil
 }
 
@@ -390,9 +406,15 @@ type write struct {
 // commit applies writes in batches, fingerprinting each before it is sent so
 // the echo can never arrive first.
 func (m *Mirror) commit(ctx context.Context, c *firestore.Client, writes []write, counter *atomic.Int64) error {
-	const batchSize = 200
-	for start := 0; start < len(writes); start += batchSize {
-		chunk := writes[start:min(start+batchSize, len(writes))]
+	const batchSize, batchBytes = 200, 4 << 20 // Firestore takes at most 10 MiB per commit
+	for len(writes) > 0 {
+		n, bytes := 0, 0
+		for n < len(writes) && n < batchSize && bytes < batchBytes {
+			bytes += value.EstimateSize(writes[n].data)
+			n++
+		}
+		chunk := writes[:n]
+		writes = writes[n:]
 		if m.cfg.DryRun {
 			for _, w := range chunk {
 				m.cfg.Log.Info("mirror: dry-run write", "path", w.path, "delete", w.data == nil)

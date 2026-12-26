@@ -142,6 +142,28 @@ func Apply(state *DocState, w *pb.Write, commitTime time.Time) (*pb.WriteResult,
 	}, nil
 }
 
+// CheckExists returns the error of a write whose exists precondition does not
+// hold, and nil for any other write.
+func CheckExists(state *DocState, w *pb.Write) error {
+	pre := w.GetCurrentDocument()
+	if _, ok := pre.GetConditionType().(*pb.Precondition_Exists); !ok {
+		return nil
+	}
+	return checkPrecondition(state, pre)
+}
+
+// MethodFor names what a write with an exists precondition asks to do in
+// security rules, whether or not the document is there.
+func MethodFor(w *pb.Write) string {
+	if _, ok := w.GetOperation().(*pb.Write_Delete); ok {
+		return "delete"
+	}
+	if w.GetCurrentDocument().GetExists() {
+		return "update"
+	}
+	return "create"
+}
+
 func checkPrecondition(state *DocState, pre *pb.Precondition) error {
 	if pre == nil {
 		return nil

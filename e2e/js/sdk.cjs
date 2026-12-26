@@ -57,6 +57,10 @@ const ids = (s) => s.docs.map((d) => d.id + ':' + sj(d.data())).join(' ');
   ok(g.exists() && g.data().n === 1, 'getDocFromServer');
   const gs = await F.getDocsFromServer(F.query(msgs(B), F.where('n', '>=', 1)));
   ok(gs.size === 1 && gs.docs[0].id === 'm1', 'getDocsFromServer size=' + gs.size);
+  const long = 'đơn hàng '.repeat(170000);                          // 2 MB, over Firestore's 1 MiB
+  await F.setDoc(F.doc(A, `${R}large/l`), { text: long });
+  const gl = await F.getDocFromServer(F.doc(B, `${R}large/l`));
+  ok(gl.exists() && gl.data().text === long, 'a 2 MB document reads back whole');
   const gm = await F.getDocFromServer(F.doc(B, `${R}chats/c1/messages/nope`));
   ok(!gm.exists(), 'getDocFromServer missing');
 

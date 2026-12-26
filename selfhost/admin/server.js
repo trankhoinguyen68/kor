@@ -42,7 +42,7 @@ async function readBody(req) {
   let size = 0;
   for await (const c of req) {
     size += c.length;
-    if (size > 4 * 1024 * 1024) throw new HttpError(413, 'Dữ liệu quá lớn');
+    if (size > 16 * 1024 * 1024) throw new HttpError(413, 'Dữ liệu quá lớn');
     chunks.push(c);
   }
   try {
@@ -129,6 +129,7 @@ http.createServer(async (req, res) => {
     });
     res.end(body);
   };
+  if (req.url === '/health') return send(200, 'ok', 'text/plain');
   if (!crypto.timingSafeEqual(sha(req.headers.authorization || ''), expected)) {
     return send(401, 'Cần đăng nhập', 'text/plain; charset=utf-8', { 'www-authenticate': 'Basic realm="kor-admin"' });
   }

@@ -17,6 +17,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/omelas-tech/kor/internal/value"
 	"github.com/omelas-tech/kor/internal/writes"
@@ -31,6 +32,7 @@ type Store struct {
 	txns    txnRegistry
 	locks   docLocks
 	indexes indexRegistry
+	auto    autoIndex
 	// indexedQueries counts queries served from index_entries. See
 	// IndexedQueries: registered and actually-used are different claims.
 	indexedQueries atomic.Int64
@@ -100,6 +102,10 @@ func Open(ctx context.Context, dsn string) (*Store, error) {
 		pool.Close()
 		return nil, err
 	}
+	if err := s.checkFeedEpoch(ctx); err != nil {
+		pool.Close()
+		return nil, err
+	}
 	if _, err := s.LoadFeedImages(ctx); err != nil {
 		pool.Close()
 		return nil, err
@@ -111,54 +117,6 @@ func (s *Store) Close() {
 	s.end()
 	s.background.Wait()
 	s.Pool.Close()
-}
-
-func (s *Store) migrate(ctx context.Context) error {
-	_, err := s.Pool.Exec(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (
-		version int PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())`)
-	if err != nil {
-		return fmt.Errorf("store: init migrations table: %w", err)
-	}
-	entries, err := migrationsFS.ReadDir("migrations")
-	if err != nil {
-		return err
-	}
-	names := make([]string, 0, len(entries))
-	for _, e := range entries {
-		names = append(names, e.Name())
-	}
-	sort.Strings(names)
-	for i, name := range names {
-		version := i + 1
-		var exists bool
-		if err := s.Pool.QueryRow(ctx,
-			`SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version=$1)`, version).Scan(&exists); err != nil {
-			return err
-		}
-		if exists {
-			continue
-		}
-		sql, err := migrationsFS.ReadFile("migrations/" + name)
-		if err != nil {
-			return err
-		}
-		tx, err := s.Pool.Begin(ctx)
-		if err != nil {
-			return err
-		}
-		if _, err := tx.Exec(ctx, string(sql)); err != nil {
-			_ = tx.Rollback(ctx)
-			return fmt.Errorf("store: migration %s: %w", name, err)
-		}
-		if _, err := tx.Exec(ctx, `INSERT INTO schema_migrations (version) VALUES ($1)`, version); err != nil {
-			_ = tx.Rollback(ctx)
-			return err
-		}
-		if err := tx.Commit(ctx); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 // DocPath is a parsed document resource name.
@@ -247,7 +205,17 @@ func (s *Store) CommitGuarded(ctx context.Context, ws []*pb.Write, guard Guard) 
 	owner := string(newID())
 	defer s.locks.release(owner)
 	s.lockWrites(ctx, owner, ws)
-	return s.applyCommit(ctx, ws, nil, nil, nil, guard)
+	return s.applyCommit(ctx, ws, nil, nil, nil, guard, false)
+}
+
+// CommitImported is Commit for documents copied from another Firestore: an
+// update that carries create_time and update_time keeps them, because
+// applications compare those times with ones they stored.
+func (s *Store) CommitImported(ctx context.Context, ws []*pb.Write) ([]*pb.WriteResult, time.Time, error) {
+	owner := string(newID())
+	defer s.locks.release(owner)
+	s.lockWrites(ctx, owner, ws)
+	return s.applyCommit(ctx, ws, nil, nil, nil, nil, true)
 }
 
 // GuardDoc is one document a commit touches. Before and After are nil when
@@ -257,6 +225,9 @@ type GuardDoc struct {
 	Before, After *Doc
 	// ReadOnly: the commit only verifies this document, it does not write it.
 	ReadOnly bool
+	// Method is set when the write's exists precondition does not hold: what the
+	// write asked to do (create, update or delete), which Before cannot tell.
+	Method string
 }
 
 // GuardReader reads other documents for a guard: Get as committed before
@@ -305,9 +276,7 @@ func stateDoc(st *writes.DocState) *Doc {
 // involved, then the union of write targets and extraLocks, each in canonical
 // order, verify recorded read versions and query results (ABORTED on drift),
 // apply writes, persist.
-func (s *Store) applyCommit(ctx context.Context, ws []*pb.Write, extraLocks []string, verify map[string]time.Time, queries []queryRead, guard Guard) ([]*pb.WriteResult, time.Time, error) {
-	commitTime := time.Now().UTC().Truncate(time.Microsecond)
-
+func (s *Store) applyCommit(ctx context.Context, ws []*pb.Write, extraLocks []string, verify map[string]time.Time, queries []queryRead, guard Guard, keepTimes bool) ([]*pb.WriteResult, time.Time, error) {
 	// Collect and lock target documents in canonical order (deadlock safety).
 	targets := make([]string, 0, len(ws))
 	paths := map[string]DocPath{}
@@ -351,17 +320,24 @@ func (s *Store) applyCommit(ctx context.Context, ws []*pb.Write, extraLocks []st
 	for _, r := range queries {
 		locks.add(r.q.CollectionID, true)
 	}
-	if err := locks.acquire(ctx, tx); err != nil {
+	var defIDs []int64
+	if err := locks.acquire(ctx, tx, queryIndexIDs(&defIDs)); err != nil {
+		return nil, time.Time{}, err
+	}
+	indexes, err := s.currentIndexes(ctx, tx, defIDs)
+	if err != nil {
 		return nil, time.Time{}, err
 	}
 
 	// Row locks (FOR UPDATE) cannot cover documents that do not exist yet, so
 	// concurrent creates of the same name would race past version checks and
-	// preconditions. Transaction-scoped advisory locks on the (sorted) name
-	// set serialize commits touching the same documents, present or not.
+	// preconditions. Transaction-scoped advisory locks on the names serialize
+	// commits touching the same documents, present or not. They are taken in the
+	// order of the keys, not the names: two names can share a key.
 	if len(lockSet) > 0 {
 		if _, err := tx.Exec(ctx,
-			`SELECT pg_advisory_xact_lock(hashtext(n)) FROM unnest($1::text[]) AS n`, lockSet); err != nil {
+			`SELECT pg_advisory_xact_lock(k) FROM (
+				SELECT DISTINCT hashtext(n) AS k FROM unnest($1::text[]) AS n ORDER BY k) AS keys`, lockSet); err != nil {
 			return nil, time.Time{}, fmt.Errorf("store: advisory locks: %w", err)
 		}
 	}
@@ -375,6 +351,16 @@ func (s *Store) applyCommit(ctx context.Context, ws []*pb.Write, extraLocks []st
 	existing, err := scanDocs(rows)
 	if err != nil {
 		return nil, time.Time{}, err
+	}
+
+	// Taken with the locks held, and always later than what it replaces, even if
+	// the clock went back: SDKs drop a snapshot older than the one they have, and
+	// a transaction recognises a changed document by its update time.
+	commitTime := time.Now().UTC().Truncate(time.Microsecond)
+	for _, name := range targets {
+		if doc, ok := existing[name]; ok && !commitTime.After(doc.UpdateTime) {
+			commitTime = doc.UpdateTime.Add(time.Microsecond)
+		}
 	}
 
 	// Optimistic-transaction validation: every read version must be unchanged
@@ -440,11 +426,36 @@ func (s *Store) applyCommit(ctx context.Context, ws []*pb.Write, extraLocks []st
 	}
 
 	results := make([]*pb.WriteResult, 0, len(ws))
+	// A guarded commit whose exists precondition fails still asks the guard, on
+	// the terms the write was sent on, and reports the precondition only to a
+	// caller who was allowed the write. Otherwise the error would tell anyone
+	// which documents exist.
+	var unmet error
+	unmetMethod := map[string]string{}
 	for _, w := range ws {
 		name, _ := writes.TargetName(w)
+		if err := writes.CheckExists(states[name], w); err != nil && guard != nil {
+			if unmet == nil {
+				unmet = err
+			}
+			if _, verify := writes.VerifyName(w); verify {
+				continue // the guard decides it as a read
+			}
+			unmetMethod[name] = writes.MethodFor(w)
+			w = proto.Clone(w).(*pb.Write)
+			w.CurrentDocument = nil
+			states[name] = &writes.DocState{Name: name}
+			guardBefore[name] = nil
+		}
 		res, err := writes.Apply(states[name], w, commitTime)
 		if err != nil {
 			return nil, time.Time{}, err
+		}
+		if u := w.GetUpdate(); keepTimes && u.GetCreateTime().IsValid() && u.GetUpdateTime().IsValid() {
+			st := states[name]
+			st.CreateTime = u.GetCreateTime().AsTime().Truncate(time.Microsecond)
+			st.UpdateTime = u.GetUpdateTime().AsTime().Truncate(time.Microsecond)
+			res.UpdateTime = timestamppb.New(st.UpdateTime)
 		}
 		results = append(results, res)
 	}
@@ -459,10 +470,13 @@ func (s *Store) applyCommit(ctx context.Context, ws []*pb.Write, extraLocks []st
 		}
 		gds := make([]GuardDoc, 0, len(targets))
 		for _, name := range targets {
-			gds = append(gds, GuardDoc{Name: name, Before: guardBefore[name], After: stateDoc(states[name]), ReadOnly: !written[name]})
+			gds = append(gds, GuardDoc{Name: name, Before: guardBefore[name], After: stateDoc(states[name]), ReadOnly: !written[name], Method: unmetMethod[name]})
 		}
 		if err := guard(ctx, commitTime, gds, &guardReader{tx: tx, states: states}); err != nil {
 			return nil, time.Time{}, err
+		}
+		if unmet != nil {
+			return nil, time.Time{}, unmet
 		}
 	}
 
@@ -472,6 +486,9 @@ func (s *Store) applyCommit(ctx context.Context, ws []*pb.Write, extraLocks []st
 			continue
 		}
 		if st.Exists {
+			if err := value.CheckLimits(name, st.Fields); err != nil {
+				return nil, time.Time{}, status.Errorf(codes.InvalidArgument, "document %s: %v", name, err)
+			}
 			if err := value.CheckVectors(st.Fields); err != nil {
 				return nil, time.Time{}, status.Errorf(codes.InvalidArgument, "document %s: %v", name, err)
 			}
@@ -483,7 +500,7 @@ func (s *Store) applyCommit(ctx context.Context, ws []*pb.Write, extraLocks []st
 			if _, err := tx.Exec(ctx, `
 				INSERT INTO documents (name, parent_path, collection_id, doc_id, data, create_time, update_time, has_vectors)
 				VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-				ON CONFLICT (name) DO UPDATE SET data = $5, update_time = $7, has_vectors = $8`,
+				ON CONFLICT (name) DO UPDATE SET data = $5, create_time = $6, update_time = $7, has_vectors = $8`,
 				name, p.ParentPath, p.CollectionID, p.DocID, data, st.CreateTime, st.UpdateTime, len(vecs) > 0); err != nil {
 				return nil, time.Time{}, fmt.Errorf("store: upsert %s: %w", name, err)
 			}
@@ -494,12 +511,7 @@ func (s *Store) applyCommit(ctx context.Context, ws []*pb.Write, extraLocks []st
 			if err := writeVectors(ctx, tx, name, p.CollectionID, vecs, stored); err != nil {
 				return nil, time.Time{}, err
 			}
-			if _, err := tx.Exec(ctx, `
-				INSERT INTO collections (parent_path, collection_id) VALUES ($1, $2)
-				ON CONFLICT DO NOTHING`, p.ParentPath, p.CollectionID); err != nil {
-				return nil, time.Time{}, fmt.Errorf("store: register collection: %w", err)
-			}
-			if err := s.refreshIndexEntries(ctx, tx, name, p.CollectionID, st.Fields, false); err != nil {
+			if err := refreshIndexEntries(ctx, tx, indexes[p.CollectionID], name, st.Fields, false); err != nil {
 				return nil, time.Time{}, err
 			}
 			if err := appendChange(ctx, tx, name, p.CollectionID, "write", imagesFor(name, st)); err != nil {
@@ -509,7 +521,7 @@ func (s *Store) applyCommit(ctx context.Context, ws []*pb.Write, extraLocks []st
 			if _, err := tx.Exec(ctx, `DELETE FROM documents WHERE name = $1`, name); err != nil {
 				return nil, time.Time{}, fmt.Errorf("store: delete %s: %w", name, err)
 			}
-			if err := s.refreshIndexEntries(ctx, tx, name, paths[name].CollectionID, nil, true); err != nil {
+			if err := refreshIndexEntries(ctx, tx, indexes[paths[name].CollectionID], name, nil, true); err != nil {
 				return nil, time.Time{}, err
 			}
 			if err := appendChange(ctx, tx, name, paths[name].CollectionID, "delete", imagesFor(name, st)); err != nil {

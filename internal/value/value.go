@@ -35,7 +35,6 @@ import (
 	"time"
 
 	pb "cloud.google.com/go/firestore/apiv1/firestorepb"
-	"google.golang.org/genproto/googleapis/type/latlng"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -72,8 +71,12 @@ func Marshal(v *pb.Value) ([]byte, error) {
 
 // Unmarshal decodes a single tagged JSON value.
 func Unmarshal(data []byte) (*pb.Value, error) {
-	var raw json.RawMessage = data
-	return decode(raw, nil)
+	p := parser{b: data}
+	v, err := p.value()
+	if err != nil {
+		return nil, err
+	}
+	return v, p.end()
 }
 
 // encode builds the tagged form of v. sp, when not nil, receives the vectors
@@ -167,158 +170,6 @@ func encodeMapPayload(fields map[string]*pb.Value, sp *splitter) (map[string]any
 		sp.path = sp.path[:len(sp.path)-1]
 	}
 	return obj, nil
-}
-
-// decode reads a tagged value. vecs holds the vectors {"v": i} refers to.
-func decode(raw json.RawMessage, vecs [][]byte) (*pb.Value, error) {
-	var obj map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &obj); err != nil {
-		return nil, fmt.Errorf("value: bad tagged value: %w", err)
-	}
-	if len(obj) != 1 {
-		return nil, fmt.Errorf("value: tagged value must have exactly one key, got %d", len(obj))
-	}
-	for tag, payload := range obj {
-		switch tag {
-		case "z":
-			return &pb.Value{ValueType: &pb.Value_NullValue{}}, nil
-		case "b":
-			var b bool
-			if err := json.Unmarshal(payload, &b); err != nil {
-				return nil, err
-			}
-			return &pb.Value{ValueType: &pb.Value_BooleanValue{BooleanValue: b}}, nil
-		case "i":
-			var s string
-			if err := json.Unmarshal(payload, &s); err != nil {
-				return nil, err
-			}
-			n, err := strconv.ParseInt(s, 10, 64)
-			if err != nil {
-				return nil, fmt.Errorf("value: bad int64 %q: %w", s, err)
-			}
-			return &pb.Value{ValueType: &pb.Value_IntegerValue{IntegerValue: n}}, nil
-		case "d":
-			var s string
-			if err := json.Unmarshal(payload, &s); err != nil {
-				return nil, err
-			}
-			f, err := parseDouble(s)
-			if err != nil {
-				return nil, err
-			}
-			return &pb.Value{ValueType: &pb.Value_DoubleValue{DoubleValue: f}}, nil
-		case "t":
-			var s string
-			if err := json.Unmarshal(payload, &s); err != nil {
-				return nil, err
-			}
-			ts, err := time.Parse(time.RFC3339Nano, s)
-			if err != nil {
-				return nil, fmt.Errorf("value: bad timestamp %q: %w", s, err)
-			}
-			return &pb.Value{ValueType: &pb.Value_TimestampValue{TimestampValue: timestamppb.New(ts)}}, nil
-		case "s":
-			var s string
-			if err := json.Unmarshal(payload, &s); err != nil {
-				return nil, err
-			}
-			return &pb.Value{ValueType: &pb.Value_StringValue{StringValue: s}}, nil
-		case "s0":
-			var s string
-			if err := json.Unmarshal(payload, &s); err != nil {
-				return nil, err
-			}
-			b, err := base64.StdEncoding.DecodeString(s)
-			if err != nil {
-				return nil, fmt.Errorf("value: bad s0 payload: %w", err)
-			}
-			return &pb.Value{ValueType: &pb.Value_StringValue{StringValue: string(b)}}, nil
-		case "y":
-			var s string
-			if err := json.Unmarshal(payload, &s); err != nil {
-				return nil, err
-			}
-			b, err := base64.StdEncoding.DecodeString(s)
-			if err != nil {
-				return nil, fmt.Errorf("value: bad bytes payload: %w", err)
-			}
-			return &pb.Value{ValueType: &pb.Value_BytesValue{BytesValue: b}}, nil
-		case "r":
-			var s string
-			if err := json.Unmarshal(payload, &s); err != nil {
-				return nil, err
-			}
-			return &pb.Value{ValueType: &pb.Value_ReferenceValue{ReferenceValue: s}}, nil
-		case "g":
-			var pair []string
-			if err := json.Unmarshal(payload, &pair); err != nil {
-				return nil, err
-			}
-			if len(pair) != 2 {
-				return nil, fmt.Errorf("value: geopoint needs [lat,lng], got %d elements", len(pair))
-			}
-			lat, err := parseDouble(pair[0])
-			if err != nil {
-				return nil, err
-			}
-			lng, err := parseDouble(pair[1])
-			if err != nil {
-				return nil, err
-			}
-			return &pb.Value{ValueType: &pb.Value_GeoPointValue{
-				GeoPointValue: &latlng.LatLng{Latitude: lat, Longitude: lng},
-			}}, nil
-		case "a":
-			var elems []json.RawMessage
-			if err := json.Unmarshal(payload, &elems); err != nil {
-				return nil, err
-			}
-			values := make([]*pb.Value, 0, len(elems))
-			for _, el := range elems {
-				v, err := decode(el, vecs)
-				if err != nil {
-					return nil, err
-				}
-				values = append(values, v)
-			}
-			return &pb.Value{ValueType: &pb.Value_ArrayValue{ArrayValue: &pb.ArrayValue{Values: values}}}, nil
-		case "m":
-			var raw map[string]json.RawMessage
-			if err := json.Unmarshal(payload, &raw); err != nil {
-				return nil, err
-			}
-			fields, err := decodeMapPayload(raw, vecs)
-			if err != nil {
-				return nil, err
-			}
-			return &pb.Value{ValueType: &pb.Value_MapValue{MapValue: &pb.MapValue{Fields: fields}}}, nil
-		case "v":
-			var i int
-			if err := json.Unmarshal(payload, &i); err != nil {
-				return nil, err
-			}
-			if i < 0 || i >= len(vecs) {
-				return nil, fmt.Errorf("value: vector %d is missing, document has %d", i, len(vecs))
-			}
-			return unpackVector(vecs[i])
-		default:
-			return nil, fmt.Errorf("value: unknown tag %q", tag)
-		}
-	}
-	panic("unreachable")
-}
-
-func decodeMapPayload(raw map[string]json.RawMessage, vecs [][]byte) (map[string]*pb.Value, error) {
-	fields := make(map[string]*pb.Value, len(raw))
-	for k, rv := range raw {
-		v, err := decode(rv, vecs)
-		if err != nil {
-			return nil, fmt.Errorf("field %q: %w", k, err)
-		}
-		fields[k] = v
-	}
-	return fields, nil
 }
 
 func formatDouble(f float64) string {

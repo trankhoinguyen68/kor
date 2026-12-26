@@ -1,0 +1,9 @@
+{
+  "name": "kor-web",
+  "version": "0.1.0",
+  "private": true,
+  "main": "server.js",
+  "dependencies": {
+    "superstatic": "^12.0.0"
+  }
+}

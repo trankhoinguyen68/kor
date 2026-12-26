@@ -57,6 +57,19 @@ firestore.example.com {
 }
 ```
 
+Inside a private container network, where the proxy is another container, both
+may bind another address with `-client-behind-proxy` (`KORD_CLIENT_BEHIND_PROXY=1`).
+The proxy must then be the only way in: tokens cross that network in clear text.
+
+### Limits
+
+With a proxy that sets `X-Forwarded-For` (Caddy does), each address gets
+`-client-rate` requests a second (default 200, bursts of five times that) and
+2000 open streams; IPv6 counts by /64. Over it, callers get
+`RESOURCE_EXHAUSTED`, which the SDKs back off from. Only the last address in the
+header counts, the one the proxy wrote. A few request bodies over 1 MiB are held
+at once; more wait.
+
 The browser transports hold no authority. Each request is forwarded to the
 client endpoint as a gRPC call carrying the caller's ID token, so
 authentication and rules are identical to the native SDKs'. Only the listed
@@ -122,6 +135,15 @@ Semantics follow Firestore:
   `getAfter()` the state the whole batch would leave. A batch or transaction
   commits only if every document in it is allowed.
 - `request.time` is the commit time.
+
+### Preconditions
+
+`update()` and `create()` carry a condition on whether the document exists.
+When it fails, the rules are asked first, and the caller sees `NOT_FOUND` or
+`ALREADY_EXISTS` only if they allow the write. Otherwise the answer is
+`PERMISSION_DENIED`, so a write cannot be used to find out which documents
+exist. A stale `update_time` is reported before the rules run, because SDK
+transactions depend on that error to retry.
 
 ### Queries
 

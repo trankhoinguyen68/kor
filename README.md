@@ -63,7 +63,9 @@ Working today (verified by tests against the real Go SDK — and by a
 production application's full API test suite passing against Kor unchanged):
 
 - Documents: create / set / merge (`MergeAll`) / update with field masks /
-  delete, preconditions (`exists`, `update_time`) with correct error codes
+  delete, preconditions (`exists`, `update_time`) with correct error codes, and
+  Firestore's document size limit, 1 MiB; an oversized document rejects the
+  whole commit
 - Field transforms: `serverTimestamp`, `increment` (saturating, mixed
   int/double), `maximum`/`minimum`, `arrayUnion`, `arrayRemove`
 - **Structured queries** (`RunQuery`): all filter operators (`==`, ranges
@@ -131,6 +133,10 @@ Firestore semantics are re-evaluated in Go. The general path is the reference
 implementation: the planner declines any shape it cannot serve exactly, and
 the index path is diffed against both it and the Google emulator.
 
+Firestore indexes every single field by itself. kord instead builds the index a
+query needs once that query has read a whole large collection a few times
+([docs](docs/indexes.md#indexes-kord-builds-by-itself)).
+
 Honest gaps in the index path: the planner declines `OR` composites across
 different fields and a second inequality field. Both fall back to the general
 path, which answers them correctly.
@@ -149,8 +155,8 @@ On the roadmap (in build order):
 | 2 | ~~Change-log~~, ~~functions runtime (runs `firebase-functions` v2 code unchanged)~~, ~~cron scheduler~~ — shipped, see [docs/functions.md](docs/functions.md) |
 | 3 | ~~Realtime: `Listen`/`Write` streams for the native mobile SDKs~~ — shipped, see [docs/realtime.md](docs/realtime.md) |
 | 4 | ~~Security rules interpreter (`firestore.rules` verbatim) + Firebase Auth token verification~~ — shipped, see [docs/security.md](docs/security.md) |
-| 5 | WebChannel transport (browser `firebase-js` support) |
-| 6 | Migration tooling: ~~streaming importer~~, ~~verifier~~, ~~reverse export~~ (all shipped, see [docs/cli.md](docs/cli.md)); bidirectional mirror remains |
+| 5 | ~~WebChannel transport (browser `firebase-js` support)~~ — shipped, see [docs/security.md](docs/security.md#browsers) |
+| 6 | Migration tooling: ~~streaming importer~~, ~~verifier~~, ~~reverse export~~, ~~whole-database copy both ways~~, ~~bidirectional mirror~~ — shipped, see [docs/cli.md](docs/cli.md) |
 
 Not in scope: Firebase Auth, Storage, FCM — Kor interoperates with them
 rather than replacing them.

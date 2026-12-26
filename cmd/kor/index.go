@@ -4,6 +4,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"sort"
@@ -135,6 +136,12 @@ func runIndexApply(args []string) {
 	}
 	fmt.Printf("\n%d definition(s) selected from %d in %s\n",
 		len(selected)+len(vectors), len(defs)+len(vectorDefs), *file)
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		fatal("%v", err)
+	}
+	if ttls, err := index.ParseTTL(f); err == nil && len(ttls) > 0 {
+		fmt.Printf("%d TTL policies in the file are not indexes: run kor ttl apply -file %s\n", len(ttls), *file)
+	}
 	if *dry {
 		return
 	}
@@ -210,6 +217,9 @@ func runIndexList(args []string) {
 			status = "ready"
 		}
 		fmt.Printf("%-9s %12d  %s\n", status, r.Entries, r.Spec)
+		if r.TooLong > 0 {
+			fmt.Printf("%-9s %12s  ^ not used: %d document(s) with values too long to index\n", "", "", r.TooLong)
+		}
 	}
 	fmt.Println("\nPENDING means registered but not backfilled: it is maintained on write " +
 		"but never used to serve a read.")
@@ -249,12 +259,23 @@ func runIndexBackfill(args []string) {
 		fmt.Println("nothing to backfill")
 		return
 	}
-	for _, d := range todo {
-		n, err := s.BackfillIndex(ctx, d)
-		if err != nil {
-			fatal("backfill %s: %v", d.Spec(), err)
+	for len(todo) > 0 {
+		var defs, rest []index.Def
+		for _, d := range todo {
+			if d.CollectionID == todo[0].CollectionID {
+				defs = append(defs, d)
+			} else {
+				rest = append(rest, d)
+			}
 		}
-		fmt.Printf("ready  %12d entries  %s\n", n, d.Spec())
+		todo = rest
+		n, err := s.BackfillIndexes(ctx, defs)
+		if err != nil {
+			fatal("%v", err)
+		}
+		for i, d := range defs {
+			fmt.Printf("ready  %12d entries  %s\n", n[i], d.Spec())
+		}
 	}
 }
 

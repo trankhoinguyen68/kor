@@ -1,0 +1,57 @@
+# Thư mục functions thứ hai trên CÙNG project Firebase (hai ứng dụng chung một database).
+# Hàm của nó gọi được ở cùng API_DOMAIN: api không có tên hàm đó thì chuyển sang api2.
+# Hai bên không được có hàm trùng tên.
+x-functions2: &functions2
+  profiles: ["functions"]
+  build:
+    context: .
+    dockerfile: selfhost/functions.Dockerfile
+    additional_contexts:
+      userfns: ${FUNCTIONS_DIR_2:?dat FUNCTIONS_DIR_2 trong .env}
+  restart: unless-stopped
+  logging:
+    driver: json-file
+    options:
+      max-size: 20m
+      max-file: "5"
+  env_file:
+    - path: ${FUNCTIONS_DIR_2}/.env
+      required: false
+  environment:
+    FIRESTORE_EMULATOR_HOST: kord:6565
+    PROJECT_ID: ${PROJECT_ID}
+    GCLOUD_PROJECT: ${PROJECT_ID}
+    STORAGE_BUCKET: ${STORAGE_BUCKET:-}
+    DATABASE_URL: ${DATABASE_URL:-}
+    TRUST_PROXY: ${TRUST_PROXY:-1}
+    # Cùng khoá với docker-compose.sa.yml; không đặt SERVICE_ACCOUNT_FILE thì bỏ qua.
+    GOOGLE_APPLICATION_CREDENTIALS: ${SERVICE_ACCOUNT_FILE:+/run/sa.json}
+  stop_grace_period: 60s
+  networks: [app]
+  depends_on:
+    kord:
+      condition: service_healthy
+
+services:
+  triggers2:
+    <<: *functions2
+    command: >
+      node /app/kor/bin/kor-functions.js --source /app/user
+      --project ${PROJECT_ID} --feed http://kord:6566 --state /state/state.json
+      --metrics 0.0.0.0:9464
+    volumes:
+      - kor-fnstate2:/state
+      - ${SERVICE_ACCOUNT_FILE:-/dev/null}:/run/sa.json:ro
+
+  api2:
+    <<: *functions2
+    command: node /app/https-host/server.js /app/user
+    volumes:
+      - ${SERVICE_ACCOUNT_FILE:-/dev/null}:/run/sa.json:ro
+
+  api:
+    environment:
+      API_FALLBACK_URL: http://api2:8080
+
+volumes:
+  kor-fnstate2:

@@ -39,8 +39,28 @@ const (
 )
 
 type txnRegistry struct {
-	mu sync.Mutex
-	m  map[string]*txnEntry
+	mu       sync.Mutex
+	m        map[string]*txnEntry
+	unlocked int       // entries with mode lockNone
+	swept    time.Time // last expiry sweep
+}
+
+// maxUnlockedTxns bounds what untrusted callers can keep open. No Firebase
+// client SDK begins transactions; they commit with preconditions.
+const maxUnlockedTxns = 10000
+
+// errExpiredTxn is worded as Firestore words it: the server SDKs run the
+// transaction again only if the message says "transaction has expired".
+var errExpiredTxn = status.Error(codes.InvalidArgument, "The referenced transaction has expired or is no longer valid.")
+
+// remove forgets a transaction. Callers hold r.mu.
+func (r *txnRegistry) remove(id string) {
+	if e, ok := r.m[id]; ok {
+		if e.mode == lockNone {
+			r.unlocked--
+		}
+		delete(r.m, id)
+	}
 }
 
 func newID() []byte {
@@ -49,24 +69,33 @@ func newID() []byte {
 	return id
 }
 
-func (r *txnRegistry) begin(mode lockMode) (id []byte, expired []string) {
+func (r *txnRegistry) begin(mode lockMode) (id []byte, expired []string, err error) {
 	id = newID()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.m == nil {
 		r.m = map[string]*txnEntry{}
 	}
-	// Lazy expiry sweep; transaction counts are small (one per in-flight
-	// RunTransaction), so a full walk is fine.
+	// Lazy expiry sweep, at most once a second: a full walk on every call would
+	// let a flood of transactions slow down everyone's.
 	now := time.Now()
-	for k, e := range r.m {
-		if now.Sub(e.created) > txnTTL {
-			delete(r.m, k)
-			expired = append(expired, k)
+	if now.Sub(r.swept) > time.Second {
+		r.swept = now
+		for k, e := range r.m {
+			if now.Sub(e.created) > txnTTL {
+				r.remove(k)
+				expired = append(expired, k)
+			}
 		}
 	}
+	if mode == lockNone {
+		if r.unlocked >= maxUnlockedTxns {
+			return nil, expired, status.Error(codes.ResourceExhausted, "too many open transactions")
+		}
+		r.unlocked++
+	}
 	r.m[string(id)] = &txnEntry{reads: map[string]time.Time{}, created: now, mode: mode}
-	return id, expired
+	return id, expired, nil
 }
 
 func (r *txnRegistry) record(id []byte, reads map[string]time.Time) error {
@@ -74,7 +103,7 @@ func (r *txnRegistry) record(id []byte, reads map[string]time.Time) error {
 	defer r.mu.Unlock()
 	e, ok := r.m[string(id)]
 	if !ok {
-		return status.Error(codes.InvalidArgument, "unknown or expired transaction")
+		return errExpiredTxn
 	}
 	for name, t := range reads {
 		// First read wins: the version the transaction logic actually saw.
@@ -90,7 +119,7 @@ func (r *txnRegistry) get(id []byte) (*txnEntry, error) {
 	defer r.mu.Unlock()
 	e, ok := r.m[string(id)]
 	if !ok {
-		return nil, status.Error(codes.InvalidArgument, "unknown or expired transaction")
+		return nil, errExpiredTxn
 	}
 	return e, nil
 }
@@ -125,35 +154,41 @@ func (r *txnRegistry) take(id []byte) (*txnEntry, error) {
 	defer r.mu.Unlock()
 	e, ok := r.m[string(id)]
 	if !ok {
-		return nil, status.Error(codes.InvalidArgument, "unknown or expired transaction")
+		return nil, errExpiredTxn
 	}
-	delete(r.m, string(id))
+	r.remove(string(id))
 	return e, nil
 }
 
 func (r *txnRegistry) drop(id []byte) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	delete(r.m, string(id))
+	r.remove(string(id))
 }
 
 // BeginTxn starts a transaction and returns its opaque id.
-func (s *Store) BeginTxn() []byte { return s.begin(lockContended) }
+func (s *Store) BeginTxn() []byte {
+	id, _ := s.begin(lockContended)
+	return id
+}
 
 // BeginRetryTxn starts a transaction that replaces an aborted one: it locks
 // the documents it reads, so it cannot lose the same race again.
-func (s *Store) BeginRetryTxn() []byte { return s.begin(lockAll) }
+func (s *Store) BeginRetryTxn() []byte {
+	id, _ := s.begin(lockAll)
+	return id
+}
 
 // BeginUnlockedTxn starts a transaction that never makes others wait, for
-// callers who are not trusted to.
-func (s *Store) BeginUnlockedTxn() []byte { return s.begin(lockNone) }
+// callers who are not trusted to. Only so many may be open at once.
+func (s *Store) BeginUnlockedTxn() ([]byte, error) { return s.begin(lockNone) }
 
-func (s *Store) begin(mode lockMode) []byte {
-	id, expired := s.txns.begin(mode)
+func (s *Store) begin(mode lockMode) ([]byte, error) {
+	id, expired, err := s.txns.begin(mode)
 	for _, owner := range expired {
 		s.locks.release(owner)
 	}
-	return id
+	return id, err
 }
 
 // LockTxnReads queues for the names the transaction has to lock. Call it before
@@ -191,5 +226,5 @@ func (s *Store) CommitTxnGuarded(ctx context.Context, id []byte, ws []*pb.Write,
 	for name := range e.reads {
 		extraLocks = append(extraLocks, name)
 	}
-	return s.applyCommit(ctx, ws, extraLocks, e.reads, e.queries, guard)
+	return s.applyCommit(ctx, ws, extraLocks, e.reads, e.queries, guard, false)
 }

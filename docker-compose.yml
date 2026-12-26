@@ -1,6 +1,13 @@
 # Kor + PostgreSQL + trang quản trị, và Cloud Functions (profile "functions").
 #   docker compose up -d --build
 #   docker compose --profile functions up -d --build
+x-logging: &logging
+  # Không giới hạn thì nhật ký của Docker lớn dần tới đầy ổ.
+  driver: json-file
+  options:
+    max-size: 20m
+    max-file: "5"
+
 x-functions: &functions
   profiles: ["functions"]
   build:
@@ -9,6 +16,7 @@ x-functions: &functions
     additional_contexts:
       userfns: ${FUNCTIONS_DIR:-./selfhost/example-functions}
   restart: unless-stopped
+  logging: *logging
   env_file:
     - path: ${FUNCTIONS_DIR:-./selfhost/example-functions}/.env
       required: false
@@ -20,19 +28,49 @@ x-functions: &functions
     STORAGE_BUCKET: ${STORAGE_BUCKET:-}
     DATABASE_URL: ${DATABASE_URL:-}
     TRUST_PROXY: ${TRUST_PROXY:-1}
+  # Hàm đang chạy dở được làm nốt khi tắt hay cập nhật.
+  stop_grace_period: 60s
   depends_on:
-    - kord
+    kord:
+      condition: service_healthy
+
+x-backup: &backup
+  build: ./selfhost/backup
+  restart: unless-stopped
+  init: true
+  logging: *logging
+  environment: &backup-env
+    PGPASSWORD: ${POSTGRES_PASSWORD}
+    PROJECT_ID: ${PROJECT_ID}
+    TZ: ${TZ:-Asia/Ho_Chi_Minh}
+    TELEGRAM_TOKEN: ${TELEGRAM_TOKEN:-}
+    TELEGRAM_CHAT: ${TELEGRAM_CHAT:-}
+    ALERT_URL: ${ALERT_URL:-}
 
 services:
   postgres:
     image: postgres:16-alpine
     restart: unless-stopped
+    logging: *logging
     environment:
       POSTGRES_USER: kor
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?dat POSTGRES_PASSWORD trong .env}
       POSTGRES_DB: kor
+    # Mặc định hợp máy nhỏ. Máy nhiều RAM: xem bảng trong selfhost/README.md.
+    command: >
+      postgres
+      -c shared_buffers=${PG_SHARED_BUFFERS:-256MB}
+      -c effective_cache_size=${PG_CACHE:-1GB}
+      -c work_mem=${PG_WORK_MEM:-8MB}
+      -c maintenance_work_mem=${PG_MAINTENANCE_MEM:-128MB}
+      -c max_wal_size=${PG_MAX_WAL:-2GB}
+      -c wal_compression=on
+      -c random_page_cost=1.1
+    shm_size: ${PG_SHM:-256m}
+    stop_grace_period: 60s
     volumes:
       - kor-pgdata:/var/lib/postgresql/data
+    networks: [db]
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U kor -d kor"]
       interval: 2s
@@ -42,22 +80,39 @@ services:
   kord:
     build: .
     restart: unless-stopped
+    logging: *logging
     environment:
-      KORD_PG_DSN: postgres://kor:${POSTGRES_PASSWORD}@postgres:5432/kor?sslmode=disable
+      KORD_PG_DSN: postgres://kor:${POSTGRES_PASSWORD}@postgres:5432/kor?sslmode=disable&pool_max_conns=${KORD_CONNECTIONS:-20}
       # Hai cổng này không có xác thực. Trong mạng Docker các service gọi được,
       # ra ngoài chỉ mở trên 127.0.0.1 của máy chủ (6565). Đừng mở rộng hơn.
       KORD_LISTEN: 0.0.0.0:6565
       KORD_METRICS: 0.0.0.0:6566
       KORD_ALLOW_PUBLIC_BIND: "1"
+      # Xoá nhật ký thay đổi cũ hơn mức này. Trigger tắt lâu hơn thì sót sự kiện.
+      KORD_CHANGELOG_RETENTION: ${CHANGELOG_RETENTION:-168h}
+      GOMEMLIMIT: ${KORD_GOMEMLIMIT:-}
+      # Tự dựng index cho query cứ phải đọc cả một bảng lớn. 0 = tắt.
+      KORD_AUTO_INDEX: ${KORD_AUTO_INDEX:-1}
+    mem_limit: ${KORD_MEMORY:-0}
+    stop_grace_period: 20s
     ports:
       - "127.0.0.1:${KOR_PORT:-6565}:6565"
+    networks: [db, app]
+    healthcheck:
+      test: ["CMD", "kor", "health"]
+      interval: 5s
+      timeout: 6s
+      retries: 12
+      start_period: 30s
     depends_on:
       postgres:
         condition: service_healthy
 
   admin:
     build: ./selfhost/admin
+    init: true
     restart: unless-stopped
+    logging: *logging
     environment:
       FIRESTORE_EMULATOR_HOST: kord:6565
       PROJECT_ID: ${PROJECT_ID:?dat PROJECT_ID trong .env}
@@ -65,8 +120,42 @@ services:
       FIRESTORE_DATABASE: ${FIRESTORE_DATABASE:-}
     ports:
       - "127.0.0.1:${ADMIN_PORT:-8081}:8081"
+    networks: [app]
     depends_on:
       - kord
+
+  # Mỗi ngày một bản sao lưu, có thử khôi phục. Xem selfhost/README.md.
+  backup:
+    <<: *backup
+    environment:
+      <<: *backup-env
+      BACKUP_AT: ${BACKUP_AT:-03:00}
+      BACKUP_KEEP_DAYS: ${BACKUP_KEEP_DAYS:-14}
+      BACKUP_TEST: ${BACKUP_TEST:-1}
+      BACKUP_COPY_DIR: ${BACKUP_COPY_DIR:-}
+      RCLONE_REMOTE: ${RCLONE_REMOTE:-}
+      RCLONE_CONFIG: /run/rclone/rclone.conf
+    volumes:
+      - ${BACKUP_DIR:-./backups}:/backups
+      - ${BACKUP_COPY_DIR:-kor-nocopy}:/copy
+      - ${RCLONE_DIR:-kor-norclone}:/run/rclone
+    networks: [db, app]
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  # Hỏng gì thì báo qua Telegram hoặc ALERT_URL.
+  monitor:
+    <<: *backup
+    command: /app/monitor.sh
+    environment:
+      <<: *backup-env
+      MONITOR_URLS: ${MONITOR_URLS:-}
+      HEARTBEAT_URL: ${HEARTBEAT_URL:-}
+      DISK_WARN: ${DISK_WARN:-85}
+    volumes:
+      - ${BACKUP_DIR:-./backups}:/backups:ro
+    networks: [app]
 
   # Trigger Firestore và onSchedule
   triggers:
@@ -74,8 +163,10 @@ services:
     command: >
       node /app/kor/bin/kor-functions.js --source /app/user
       --project ${PROJECT_ID} --feed http://kord:6566 --state /state/state.json
+      --metrics 0.0.0.0:9464
     volumes:
       - kor-fnstate:/state
+    networks: [app]
 
   # onCall và onRequest
   api:
@@ -83,7 +174,17 @@ services:
     command: node /app/https-host/server.js /app/user
     ports:
       - "127.0.0.1:${API_PORT:-8080}:8080"
+    networks: [app]
+
+# Mỗi service chỉ thấy đúng những gì nó cần: cloudflared và caddy (đứng ngoài
+# cùng) không với tới PostgreSQL.
+networks:
+  db:
+    internal: true
+  app:
 
 volumes:
   kor-pgdata:
   kor-fnstate:
+  kor-nocopy:
+  kor-norclone:

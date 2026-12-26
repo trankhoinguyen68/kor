@@ -17,6 +17,7 @@ package web
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -34,6 +35,7 @@ import (
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/omelas-tech/kor/internal/limit"
 	"github.com/omelas-tech/kor/internal/writes"
 )
 
@@ -50,7 +52,13 @@ type Options struct {
 	Hang time.Duration
 	// Noop is the keepalive interval on an open back channel. Default 20s.
 	Noop time.Duration
+	// Limiter bounds each caller (see package limit). nil = no limit.
+	Limiter *limit.Limiter
 }
+
+// maxSessions bounds the WebChannel sessions of all callers together. Each is a
+// gRPC stream and a few goroutines.
+const maxSessions = 50000
 
 // Handler serves the REST and WebChannel transports, forwarding to client.
 func Handler(client pb.FirestoreClient, opts Options) http.Handler {
@@ -66,7 +74,7 @@ func Handler(client pb.FirestoreClient, opts Options) http.Handler {
 	if opts.Noop == 0 {
 		opts.Noop = 20 * time.Second
 	}
-	g := &gateway{client: client, opts: opts, origins: map[string]bool{}, sessions: newSessions(opts)}
+	g := &gateway{client: client, opts: opts, origins: map[string]bool{}, sessions: newSessions(opts), large: make(chan struct{}, largeBodies)}
 	for _, o := range opts.Origins {
 		g.origins[strings.TrimSuffix(o, "/")] = true
 	}
@@ -78,10 +86,16 @@ type gateway struct {
 	opts     Options
 	origins  map[string]bool
 	sessions *sessions
+	large    chan struct{} // one entry per body over smallBody being held
 }
 
 func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !g.cors(w, r) {
+		return
+	}
+	if !g.opts.Limiter.Allow(caller(r)) {
+		// The SDKs back off as far as they can on RESOURCE_EXHAUSTED.
+		writeError(w, status.Error(codes.ResourceExhausted, "too many requests from this address"))
 		return
 	}
 	switch p := r.URL.Path; {
@@ -132,6 +146,54 @@ func outgoing(ctx context.Context, authorization string) context.Context {
 	return metadata.AppendToOutgoingContext(ctx, "authorization", authorization)
 }
 
+// maxBody fits a commit of rpc.MaxMessageSize as JSON. WebChannel also
+// URL-encodes it, which triples text that is not ASCII.
+const maxBody = 48 << 20
+
+// Bodies are read before anything is known about the caller, so only a few
+// large ones are held at once; the rest wait.
+const (
+	smallBody    = 1 << 20
+	largeBodies  = 8
+	largeWait    = 10 * time.Second
+	bodyDeadline = 2 * time.Minute // a sender this slow is holding a place
+)
+
+// caller is who the reverse proxy says is asking; empty without one.
+func caller(r *http.Request) string {
+	return limit.Key(strings.Join(r.Header.Values("X-Forwarded-For"), ","))
+}
+
+func (g *gateway) readBody(w http.ResponseWriter, r *http.Request) ([]byte, error) {
+	rc := http.NewResponseController(w)
+	_ = rc.SetReadDeadline(time.Now().Add(bodyDeadline))
+	defer func() { _ = rc.SetReadDeadline(time.Time{}) }()
+
+	src := http.MaxBytesReader(w, r.Body, maxBody)
+	body, err := io.ReadAll(io.LimitReader(src, smallBody))
+	if err == nil && len(body) == smallBody {
+		wait := time.NewTimer(largeWait)
+		defer wait.Stop()
+		select {
+		case g.large <- struct{}{}:
+			// Given back when the request is over; until then it holds the body.
+			context.AfterFunc(r.Context(), func() { <-g.large })
+		case <-wait.C:
+			return nil, status.Error(codes.Unavailable, "too many large requests at once")
+		case <-r.Context().Done():
+			return nil, r.Context().Err()
+		}
+		var rest []byte
+		rest, err = io.ReadAll(src)
+		body = append(body, rest...)
+	}
+	var tooLarge *http.MaxBytesError
+	if errors.As(err, &tooLarge) {
+		return nil, fmt.Errorf("request is larger than %d bytes", tooLarge.Limit)
+	}
+	return body, err
+}
+
 // --- REST --------------------------------------------------------------------
 
 var unmarshal = protojson.UnmarshalOptions{DiscardUnknown: true}
@@ -173,9 +235,12 @@ func (g *gateway) rest(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, 16<<20))
+	body, err := g.readBody(w, r)
 	if err != nil {
-		writeError(w, status.Error(codes.InvalidArgument, err.Error()))
+		if status.Code(err) == codes.Unknown {
+			err = status.Error(codes.InvalidArgument, err.Error())
+		}
+		writeError(w, err)
 		return
 	}
 	if len(body) == 0 {

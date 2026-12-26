@@ -11,6 +11,7 @@ import (
 	rpcstatus "google.golang.org/genproto/googleapis/rpc/status"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/emptypb"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -20,12 +21,17 @@ import (
 	"github.com/omelas-tech/kor/internal/store"
 )
 
+// KeepTimesHeader on a Commit to the trusted endpoint keeps the create_time and
+// update_time of the documents in it (kor import).
+const KeepTimesHeader = "x-kor-keep-times"
+
 // Server implements pb.FirestoreServer.
 type Server struct {
 	pb.UnimplementedFirestoreServer
-	store *store.Store
-	hub   *hub
-	sec   *security // nil on the trusted endpoint
+	store  *store.Store
+	hub    *hub
+	shared sharer
+	sec    *security // nil on the trusted endpoint
 }
 
 // writeGuard returns the commit guard for the caller (nil when trusted).
@@ -64,6 +70,8 @@ func (s *Server) Commit(ctx context.Context, req *pb.CommitRequest) (*pb.CommitR
 	}
 	if txn := req.GetTransaction(); len(txn) > 0 {
 		results, commitTime, err = s.store.CommitTxnGuarded(ctx, txn, req.GetWrites(), guard)
+	} else if s.sec == nil && len(metadata.ValueFromIncomingContext(ctx, KeepTimesHeader)) > 0 {
+		results, commitTime, err = s.store.CommitImported(ctx, req.GetWrites())
 	} else {
 		results, commitTime, err = s.store.CommitGuarded(ctx, req.GetWrites(), guard)
 	}
@@ -83,19 +91,23 @@ func (s *Server) BeginTransaction(ctx context.Context, req *pb.BeginTransactionR
 			return nil, err
 		}
 	}
-	return &pb.BeginTransactionResponse{Transaction: s.beginTxn(req.GetOptions())}, nil
+	id, err := s.beginTxn(req.GetOptions())
+	if err != nil {
+		return nil, err
+	}
+	return &pb.BeginTransactionResponse{Transaction: id}, nil
 }
 
 // beginTxn starts a transaction. Only trusted callers may hold locks: on the
 // client endpoint a stranger could otherwise stall other people's writes.
-func (s *Server) beginTxn(opts *pb.TransactionOptions) []byte {
+func (s *Server) beginTxn(opts *pb.TransactionOptions) ([]byte, error) {
 	switch {
 	case s.sec != nil:
 		return s.store.BeginUnlockedTxn()
 	case len(opts.GetReadWrite().GetRetryTransaction()) > 0:
-		return s.store.BeginRetryTxn()
+		return s.store.BeginRetryTxn(), nil
 	default:
-		return s.store.BeginTxn()
+		return s.store.BeginTxn(), nil
 	}
 }
 
@@ -126,7 +138,10 @@ func (s *Server) RunQuery(req *pb.RunQueryRequest, stream pb.Firestore_RunQueryS
 	// be asked for here and goes back on the first response.
 	var newTxn []byte
 	if req.GetNewTransaction() != nil {
-		newTxn = s.beginTxn(req.GetNewTransaction())
+		var err error
+		if newTxn, err = s.beginTxn(req.GetNewTransaction()); err != nil {
+			return err
+		}
 		txnID = newTxn
 	}
 	readTime := timestamppb.New(time.Now().UTC().Truncate(time.Microsecond))
@@ -197,7 +212,10 @@ func (s *Server) RunAggregationQuery(req *pb.RunAggregationQueryRequest, stream 
 	}
 	var newTxn []byte
 	if req.GetNewTransaction() != nil {
-		newTxn = s.beginTxn(req.GetNewTransaction())
+		var err error
+		if newTxn, err = s.beginTxn(req.GetNewTransaction()); err != nil {
+			return err
+		}
 		txnID = newTxn
 	}
 	var n int64
@@ -290,7 +308,10 @@ func (s *Server) BatchGetDocuments(req *pb.BatchGetDocumentsRequest, stream pb.F
 	txnID := req.GetTransaction()
 	var newTxn []byte
 	if req.GetNewTransaction() != nil {
-		newTxn = s.beginTxn(req.GetNewTransaction())
+		var err error
+		if newTxn, err = s.beginTxn(req.GetNewTransaction()); err != nil {
+			return err
+		}
 		txnID = newTxn
 	}
 
@@ -349,27 +370,16 @@ func (s *Server) BatchGetDocuments(req *pb.BatchGetDocumentsRequest, stream pb.F
 	return nil
 }
 
-// ListCollectionIds lists the collection ids under a parent, from the
-// registry maintained on write.
+// ListCollectionIds lists the ids of the collections under a parent.
 func (s *Server) ListCollectionIds(ctx context.Context, req *pb.ListCollectionIdsRequest) (*pb.ListCollectionIdsResponse, error) {
 	if s.sec != nil {
 		return nil, errDenied // admin-only in Firestore too
 	}
-	rows, err := s.store.Pool.Query(ctx,
-		`SELECT collection_id FROM collections WHERE parent_path = $1 ORDER BY collection_id`, req.GetParent())
+	ids, err := s.store.ListCollectionIDs(ctx, req.GetParent())
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var resp pb.ListCollectionIdsResponse
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
-		}
-		resp.CollectionIds = append(resp.CollectionIds, id)
-	}
-	return &resp, rows.Err()
+	return &pb.ListCollectionIdsResponse{CollectionIds: ids}, nil
 }
 
 func docProto(doc *store.Doc) (*pb.Document, error) {

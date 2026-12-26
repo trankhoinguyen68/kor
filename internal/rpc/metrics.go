@@ -1,7 +1,11 @@
 package rpc
 
 import (
+	"context"
+	"io"
+	"net"
 	"net/http"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
@@ -17,16 +21,30 @@ var rpcDuration = promauto.NewHistogramVec(
 	[]string{"method", "code"},
 )
 
-// ServeMetrics exposes Prometheus metrics on addr (bind loopback only), plus
-// any extra handlers (the change-feed API) on the same admin listener.
-// Returns the server so callers can Close it.
-func ServeMetrics(addr string, extra ...http.Handler) *http.Server {
+// ServeMetrics exposes Prometheus metrics and /healthz on addr (bind loopback
+// only), plus any extra handlers (the change-feed API) on the same admin
+// listener. healthy says whether kord can serve. Returns the server so callers
+// can Close it, or an error if the address cannot be bound.
+func ServeMetrics(addr string, healthy func(context.Context) error, extra ...http.Handler) (*http.Server, error) {
 	mux := http.NewServeMux()
 	mux.Handle("/metrics", promhttp.Handler())
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+		defer cancel()
+		if err := healthy(ctx); err != nil {
+			http.Error(w, err.Error(), http.StatusServiceUnavailable)
+			return
+		}
+		_, _ = io.WriteString(w, "ok\n")
+	})
 	for _, h := range extra {
 		mux.Handle("/feed/", h)
 	}
-	srv := &http.Server{Addr: addr, Handler: mux}
-	go func() { _ = srv.ListenAndServe() }()
-	return srv
+	lis, err := net.Listen("tcp", addr)
+	if err != nil {
+		return nil, err
+	}
+	srv := &http.Server{Handler: mux}
+	go func() { _ = srv.Serve(lis) }()
+	return srv, nil
 }

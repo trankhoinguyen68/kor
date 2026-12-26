@@ -1,0 +1,5 @@
+{$WEB_ALL_DOMAINS} {
+	reverse_proxy web:8080 {
+		import cho
+	}
+}
