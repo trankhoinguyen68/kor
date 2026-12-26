@@ -101,7 +101,7 @@ service cloud.firestore { match /databases/{d}/documents {
 	}
 }
 
-// A document may pass Firestore's 1 MiB; one over 2 MiB fails the whole commit.
+// A document past the limit and its safety margin fails the whole commit.
 func TestOversizedDocumentRollsBack(t *testing.T) {
 	ctx := context.Background()
 	startKord(t)

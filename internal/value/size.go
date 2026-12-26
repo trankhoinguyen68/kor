@@ -7,15 +7,17 @@ import (
 	pb "cloud.google.com/go/firestore/apiv1/firestorepb"
 )
 
-// Limits on a document, in bytes, counted the way Firestore counts them. A write
-// that goes over fails, and takes its whole commit with it.
+// The limit on a document is Firestore's, 1 MiB, counted the way Firestore counts
+// it. That is what the documentation and the errors say.
 //
-// The document limit is twice Firestore's 1 MiB, on purpose: a document that has
-// grown a little past Firestore's limit keeps working here. It cannot be copied
-// back to Firestore.
+// What is enforced is twice that, as a safety margin only: a document that has
+// crept a little past the limit keeps working instead of failing its commit.
 const (
-	MaxDocumentSize  = 2 << 20
-	maxPropertySize  = MaxDocumentSize - 89 // one string or bytes value; Firestore keeps the same 89 bytes
+	documentLimit = 1 << 20            // as documented
+	propertyLimit = documentLimit - 89 // as documented: one string or bytes value
+
+	MaxDocumentSize  = 2 * documentLimit // as enforced
+	maxPropertySize  = MaxDocumentSize - 89
 	maxFieldNameSize = 1500
 	maxSegmentSize   = 1500 // one collection or document id
 )
@@ -34,7 +36,7 @@ func CheckLimits(name string, fields map[string]*pb.Value) error {
 	}
 	if size += nameSize(name) + 32; size > MaxDocumentSize {
 		return fmt.Errorf("cannot be written because its size (%d bytes) exceeds the maximum allowed size of %d bytes",
-			size, MaxDocumentSize)
+			size, documentLimit)
 	}
 	return nil
 }
@@ -109,5 +111,5 @@ func valueSize(field string, v *pb.Value) (int, error) {
 }
 
 func tooLong(field string) error {
-	return fmt.Errorf("the value of property %q is longer than %d bytes", field, maxPropertySize)
+	return fmt.Errorf("the value of property %q is longer than %d bytes", field, propertyLimit)
 }
