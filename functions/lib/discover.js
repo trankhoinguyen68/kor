@@ -25,6 +25,9 @@ const FIRESTORE_PREFIX = 'google.cloud.firestore.document.v1.';
  * @property {string} [schedule]
  * @property {string} [timeZone]
  * @property {number} [retryCount]
+ * @property {number} [timeoutSeconds]
+ * @property {number} [concurrency]    requests one instance takes at once
+ * @property {number} [maxInstances]
  */
 
 /** @returns {Discovered[]} */
@@ -43,7 +46,7 @@ function walk(obj, prefix, out, seen) {
   for (const [k, v] of Object.entries(obj)) {
     const name = prefix ? `${prefix}-${k}` : k;
     if (typeof v === 'function' && v.__endpoint) {
-      out.push(classify(name, v));
+      out.push({ ...classify(name, v), ...limits(v.__endpoint) });
     } else if (v && typeof v === 'object' && !Array.isArray(v) && isPlain(v)) {
       walk(v, name, out, seen);
     }
@@ -66,6 +69,16 @@ function val(x) {
     return undefined;
   }
   return x;
+}
+
+/** What the code asks for; Cloud Functions gives 60 seconds when it asks for nothing. */
+function limits(ep) {
+  const positive = (x) => (Number(val(x)) > 0 ? Number(val(x)) : undefined);
+  return {
+    timeoutSeconds: positive(ep.timeoutSeconds) ?? 60,
+    concurrency: positive(ep.concurrency),
+    maxInstances: positive(ep.maxInstances),
+  };
 }
 
 /** @returns {Discovered} */

@@ -57,6 +57,7 @@ type secureEnv struct {
 	admin *firestore.Client
 	key   *rsa.PrivateKey
 	addr  string
+	srv   *rpc.Server
 }
 
 func startSecure(t *testing.T) *secureEnv {
@@ -87,7 +88,7 @@ func startSecure(t *testing.T) *secureEnv {
 		return lis.Addr().String()
 	}
 	adminAddr := serve(trusted)
-	env := &secureEnv{key: key, addr: serve(client)}
+	env := &secureEnv{key: key, addr: serve(client), srv: client}
 	env.admin = dialAs(t, adminAddr, "")
 	return env
 }

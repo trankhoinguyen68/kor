@@ -39,11 +39,12 @@ func SplitFields(fields map[string]*pb.Value) ([]byte, []VectorField, error) {
 // JoinFields is the inverse of SplitFields. It also reads documents whose
 // vectors are inline.
 func JoinFields(data []byte, vecs [][]byte) (map[string]*pb.Value, error) {
-	var raw map[string]json.RawMessage
-	if err := json.Unmarshal(data, &raw); err != nil {
-		return nil, fmt.Errorf("value: bad document data: %w", err)
+	p := parser{b: data, vecs: vecs}
+	fields, err := p.fields()
+	if err != nil {
+		return nil, err
 	}
-	return decodeMapPayload(raw, vecs)
+	return fields, p.end()
 }
 
 // PackVector encodes a vector value as one byte holding the component width

@@ -8,6 +8,10 @@
 // page. Events for one document are delivered in commit order; different
 // documents run concurrently. Handlers should be idempotent — Firestore asks
 // the same of them.
+//
+// A function that runs past its timeoutSeconds counts as failed. There is no
+// instance to throw away here, so the code itself goes on; but nothing waits
+// for it any longer.
 
 const fs = require('node:fs');
 const http = require('node:http');
@@ -54,6 +58,10 @@ class Runtime {
     this.collections = [...new Set(this.triggers.map((t) => t.collection))].sort();
     this.state = loadState(this.o.stateFile);
     this.stopped = false;
+    /** @type {Set<() => void>} cut a sleep short */
+    this.sleepers = new Set();
+    /** @type {Set<Promise<void>>} scheduled runs in progress */
+    this.active = new Set();
     /** @type {Set<string>} scheduled functions currently running */
     this.running = new Set();
     this.metrics = { events: 0, invocations: 0, failures: 0, skippedNoImages: 0, scheduled: 0, lagSeconds: 0 };
@@ -69,11 +77,12 @@ class Runtime {
       collections: this.collections,
     });
     await Promise.all(tasks);
+    await Promise.all(this.active);
   }
 
   stop() {
     this.stopped = true;
-    if (this.wake) this.wake();
+    for (const wake of this.sleepers) wake();
   }
 
   async feedLoop() {
@@ -99,14 +108,16 @@ class Runtime {
       }
       if (page.changes.length) {
         await this.handlePage(page.changes);
+        if (this.unfinished) return;
         this.state.cursor = page.cursor;
         saveState(this.o.stateFile, this.state);
         const last = page.changes[page.changes.length - 1];
         this.metrics.lagSeconds = Math.max(0, (Date.now() - Date.parse(last.at)) / 1000);
       } else {
         this.metrics.lagSeconds = 0;
+        // Only here: a page of large documents is short and still not the last.
+        await this.sleep(this.o.pollMs);
       }
-      if (page.changes.length < this.o.pageSize) await this.sleep(this.o.pollMs);
     }
   }
 
@@ -159,7 +170,7 @@ class Runtime {
     for (let attempt = 1; ; attempt++) {
       this.metrics.invocations++;
       try {
-        await t.fn(event);
+        await withTimeout(Promise.resolve().then(() => t.fn(event)), t.timeoutSeconds);
         return;
       } catch (e) {
         this.metrics.failures++;
@@ -168,6 +179,10 @@ class Runtime {
           document: event.document, attempt, retry: t.retry, err: e && e.stack ? e.stack : String(e),
         });
         if (last) return;
+        if (this.stopped) {
+          this.unfinished = true; // delivered again on the next start
+          return;
+        }
         await this.sleep(Math.min(60000, 1000 * 2 ** (attempt - 1)));
       }
     }
@@ -175,28 +190,69 @@ class Runtime {
 
   async cronLoop() {
     this.state.lastFired = this.state.lastFired || {};
+    // Runs the last stop or crash cut off. Once each: forgotten before they
+    // start, so a job that brings the process down does not do it forever.
+    const cut = this.state.inflight || {};
+    this.state.inflight = {};
+    saveState(this.o.stateFile, this.state);
+    for (const s of this.schedules) {
+      if (!cut[s.name]) continue;
+      this.log('warn', `${s.name} was interrupted; running it again`, { slot: cut[s.name] });
+      this.fire(s, new Date(cut[s.name]));
+    }
     while (!this.stopped) {
-      const now = new Date();
-      for (const s of this.schedules) {
-        const w = cron.wallClock(now, s.timeZone);
+      this.tick(new Date());
+      // Sleep to just past the next minute boundary.
+      await this.sleep(60000 - (Date.now() % 60000) + 50);
+    }
+  }
+
+  /** Fires what is due at now, or came due in the last hour while nothing was looking. */
+  tick(now) {
+    const minute = Math.floor(now.getTime() / 60000);
+    const since = this.state.lastTick && this.state.lastTick < minute
+      ? Math.max(this.state.lastTick + 1, minute - 60) : minute;
+    const due = [];
+    for (const s of this.schedules) {
+      for (let m = minute; m >= since; m--) {
+        const at = m === minute ? now : new Date(m * 60000);
+        const w = cron.wallClock(at, s.timeZone);
         if (!s.cron.matches(w)) continue;
         // Keyed on the wall-clock minute in the job's zone: a restart within
         // the minute does not fire twice, and neither does the repeated hour
         // when DST falls back.
         const key = `${w.year}-${w.month}-${w.dom}T${w.hour}:${w.minute}`;
-        if (this.state.lastFired[s.name] === key) continue;
-        this.state.lastFired[s.name] = key;
-        saveState(this.o.stateFile, this.state);
-        if (this.running.has(s.name)) {
-          this.log('warn', `${s.name} still running from its previous slot; this one is skipped`, { slot: key });
-          continue;
+        if (this.state.lastFired[s.name] !== key) {
+          this.state.lastFired[s.name] = key;
+          due.push([s, at, key]);
         }
-        this.running.add(s.name);
-        this.runScheduled(s, now).finally(() => this.running.delete(s.name));
+        break; // several missed slots make one run
       }
-      // Sleep to just past the next minute boundary.
-      await this.sleep(60000 - (Date.now() % 60000) + 50);
     }
+    this.state.lastTick = minute;
+    saveState(this.o.stateFile, this.state);
+    for (const [s, at, key] of due) {
+      if (this.running.has(s.name)) {
+        this.log('warn', `${s.name} still running from its previous slot; this one is skipped`, { slot: key });
+        continue;
+      }
+      this.state.inflight[s.name] = at.toISOString();
+      saveState(this.o.stateFile, this.state);
+      this.fire(s, at);
+    }
+  }
+
+  fire(s, at) {
+    this.running.add(s.name);
+    const run = this.runScheduled(s, at).finally(() => {
+      this.running.delete(s.name);
+      this.active.delete(run);
+      if (this.state.inflight[s.name]) {
+        delete this.state.inflight[s.name];
+        saveState(this.o.stateFile, this.state);
+      }
+    });
+    this.active.add(run);
   }
 
   /** Scheduled functions are HTTP handlers Cloud Scheduler calls; call them the same way. */
@@ -204,17 +260,17 @@ class Runtime {
     for (let attempt = 1; ; attempt++) {
       this.metrics.scheduled++;
       const t0 = Date.now();
-      const code = await callHttp(s.fn, {
+      const code = await withTimeout(callHttp(s.fn, {
         'x-cloudscheduler-jobname': `kor-${s.name}`,
         'x-cloudscheduler-scheduletime': at.toISOString(),
-      });
+      }), s.timeoutSeconds).catch(() => 504);
       const ms = Date.now() - t0;
       if (code < 400) {
         this.log('info', `${s.name} ran`, { ms, attempt });
         return;
       }
       this.metrics.failures++;
-      const last = attempt > s.retryCount;
+      const last = attempt > s.retryCount || this.stopped;
       this.log(last ? 'error' : 'warn', `${s.name} failed`, { status: code, ms, attempt });
       if (last) return;
       await this.sleep(Math.min(300000, 10000 * 2 ** (attempt - 1)));
@@ -240,11 +296,12 @@ class Runtime {
           let json = {};
           try {
             json = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-          } catch {
-            // fall through with an empty object; the status decides
+          } catch (e) {
+            if (res.statusCode < 400) return reject(new Error(`${method} ${p}: bad response: ${e.message}`));
           }
           if (res.statusCode >= 400) reject(new Error(`${method} ${p}: HTTP ${res.statusCode} ${json.error || ''}`));
           else resolve(json);
+          return undefined;
         });
         res.on('error', reject);
       });
@@ -256,8 +313,10 @@ class Runtime {
 
   sleep(ms) {
     return new Promise((resolve) => {
-      const t = setTimeout(resolve, ms);
-      this.wake = () => { clearTimeout(t); resolve(); };
+      const wake = () => { clearTimeout(t); this.sleepers.delete(wake); resolve(); };
+      const t = setTimeout(wake, ms);
+      this.sleepers.add(wake);
+      if (this.stopped) wake();
     });
   }
 }
@@ -268,12 +327,19 @@ function parseName(name) {
   return m ? { project: m[1], database: m[2], path: m[3] } : null;
 }
 
-/** The CloudEvent Eventarc would deliver, in its JSON encoding. */
+/**
+ * The CloudEvent Eventarc would deliver, in its JSON encoding.
+ *
+ * With one difference: when a side is missing (a create or a delete), source is
+ * the document's name, not the database's. Given JSON, firebase-functions 5 to
+ * 7.3 build the missing side's snapshot from source, and throw on the database's.
+ */
 function buildEvent(t, c, parsed, before, after) {
+  const database = `projects/${parsed.project}/databases/${parsed.database}`;
   const ev = {
     specversion: '1.0',
     id: `kor-${c.xid}-${c.seq}`,
-    source: `//firestore.googleapis.com/projects/${parsed.project}/databases/${parsed.database}`,
+    source: before && after ? `//firestore.googleapis.com/${database}` : `${database}/documents/${parsed.path}`,
     type: t.eventType,
     subject: `documents/${parsed.path}`,
     time: c.at,
@@ -291,6 +357,16 @@ function buildEvent(t, c, parsed, before, after) {
     ev.authid = '';
   }
   return ev;
+}
+
+/** Rejects when p takes longer than seconds; undefined = no limit. */
+function withTimeout(p, seconds) {
+  if (!seconds) return p;
+  let t;
+  const late = new Promise((_, reject) => {
+    t = setTimeout(() => reject(new Error(`timed out after ${seconds}s`)), seconds * 1000);
+  });
+  return Promise.race([p, late]).finally(() => clearTimeout(t));
 }
 
 /** Invoke an (req, res) handler in-process. Resolves with the status code. */

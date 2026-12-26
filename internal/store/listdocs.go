@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"strings"
+
+	"github.com/jackc/pgx/v5"
 )
 
 // ListDocumentIDs returns, in order, the ids of the documents directly in the
@@ -33,4 +35,37 @@ func (s *Store) ListDocumentIDs(ctx context.Context, prefix, after string, limit
 		ids = append(ids, id)
 	}
 	return ids, rows.Err()
+}
+
+// ListCollectionIDs returns, in order, the ids of the collections directly
+// under parent that hold a document at any depth. A collection whose documents
+// were all deleted is not listed; one with only documents below missing
+// documents is, or a backup or recursive delete that starts from the list
+// would skip them.
+//
+// It walks the primary key, one probe per collection, however many documents
+// each holds. The collections table from the first migration is no longer read
+// or written: it recorded neither case.
+func (s *Store) ListCollectionIDs(ctx context.Context, parent string) ([]string, error) {
+	// Every name in collection c starts with "<parent>/c/", and "0" is the byte
+	// after "/", so "<parent>/c0" is the first possible name past it.
+	rows, err := s.Pool.Query(ctx, `
+		WITH RECURSIVE walk AS (
+			SELECT (SELECT name FROM documents WHERE name >= $1 AND name < $2 ORDER BY name LIMIT 1) AS name
+			UNION ALL
+			SELECT (SELECT d.name FROM documents d
+				WHERE d.name >= $1 || split_part(substr(walk.name, length($1) + 1), '/', 1) || '0' AND d.name < $2
+				ORDER BY d.name LIMIT 1)
+			FROM walk WHERE walk.name IS NOT NULL
+		)
+		SELECT split_part(substr(name, length($1) + 1), '/', 1) COLLATE "C" AS id
+		FROM walk WHERE name IS NOT NULL ORDER BY id`, parent+"/", parent+"0")
+	if err != nil {
+		return nil, fmt.Errorf("store: list collections: %w", err)
+	}
+	ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return nil, fmt.Errorf("store: list collections: %w", err)
+	}
+	return ids, nil
 }

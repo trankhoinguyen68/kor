@@ -26,6 +26,14 @@ jobs:
   # firebase-admin driven through two kords (one standing in for Google).
   functions:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # The major before the latest too: most deployed codebases are on it,
+        # and it builds snapshots from an event differently.
+        sdk:
+          - firebase-functions@^6 firebase-admin@^12
+          - firebase-functions@^7 firebase-admin@^14
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -42,10 +50,24 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/fb" && cd "$RUNNER_TEMP/fb"
           npm init -y >/dev/null
-          npm install --no-audit --no-fund firebase-functions@^7 firebase-admin@^14
+          npm install --no-audit --no-fund ${{ matrix.sdk }}
       - run: functions/test/e2e/run.sh
         env:
           FIREBASE_NODE_MODULES: ${{ runner.temp }}/fb/node_modules
+
+  # What serves a project's HTTPS functions and web site in the self-host kit.
+  # The whole kit runs in selfhost.yml.
+  selfhost-servers:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci --no-audit --no-fund && node --test limits.test.js
+        working-directory: selfhost/https-host
+      - run: npm ci --no-audit --no-fund && node --test
+        working-directory: selfhost/web
 
   # Realtime through a real client SDK: firebase-js under Node uses the same
   # gRPC Listen/Write streams as the native mobile SDKs.

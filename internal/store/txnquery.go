@@ -40,7 +40,7 @@ func (r *txnRegistry) recordQuery(id []byte, read queryRead) error {
 	defer r.mu.Unlock()
 	e, ok := r.m[string(id)]
 	if !ok {
-		return status.Error(codes.InvalidArgument, "unknown or expired transaction")
+		return errExpiredTxn
 	}
 	e.queries = append(e.queries, read)
 	return nil
@@ -61,6 +61,7 @@ func (s *Store) RunTxnQuery(ctx context.Context, id []byte, q *query.Query, yiel
 	if err := checkTxnQuery(q); err != nil {
 		return err
 	}
+	s.LockTxnReads(ctx, id, []string{queryLock(q.CollectionID)})
 	var docs []*Doc
 	read := queryRead{q: q}
 	if err := s.txnView(ctx, id, func(tx pgx.Tx) error {
@@ -92,6 +93,7 @@ func (s *Store) RunTxnCount(ctx context.Context, id []byte, q *query.Query, upTo
 	if err := checkTxnQuery(q); err != nil {
 		return 0, err
 	}
+	s.LockTxnReads(ctx, id, []string{queryLock(q.CollectionID)})
 	var n int64
 	err := s.txnView(ctx, id, func(tx pgx.Tx) error {
 		var err error
@@ -129,6 +131,7 @@ func (s *Store) verifyQueries(ctx context.Context, tx pgx.Tx, reads []queryRead)
 			same = same && i == len(r.docs)
 		}
 		if !same {
+			s.locks.conflict(queryLock(r.q.CollectionID))
 			return status.Errorf(codes.Aborted,
 				"transaction contention: the result of a query on %q changed", r.q.CollectionID)
 		}
@@ -153,8 +156,9 @@ func (l collectionLocks) add(collectionID string, exclusive bool) {
 }
 
 // acquire takes the locks in key order, which every commit does, so they cannot
-// deadlock among themselves.
-func (l collectionLocks) acquire(ctx context.Context, tx pgx.Tx) error {
+// deadlock among themselves. then adds statements to run once they are held, in
+// the same round trip.
+func (l collectionLocks) acquire(ctx context.Context, tx pgx.Tx, then ...func(*pgx.Batch)) error {
 	if len(l) == 0 {
 		return nil
 	}
@@ -170,6 +174,9 @@ func (l collectionLocks) acquire(ctx context.Context, tx pgx.Tx) error {
 			lock = "pg_advisory_xact_lock"
 		}
 		batch.Queue("SELECT "+lock+"($1::int4, $2::int4)", collectionLockClass, k)
+	}
+	for _, queue := range then {
+		queue(batch)
 	}
 	if err := tx.SendBatch(ctx, batch).Close(); err != nil {
 		return fmt.Errorf("store: collection locks: %w", err)

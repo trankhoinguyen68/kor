@@ -12,7 +12,12 @@ ui-debug.log
 
 # selfhost
 .env
+.env.*
+!.env.example
 node_modules/
 
 # khoá service account
 secrets/
+
+# bản sao lưu
+backups/

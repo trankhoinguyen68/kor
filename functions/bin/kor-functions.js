@@ -17,7 +17,7 @@ const path = require('node:path');
 const { createRequire } = require('node:module');
 const { discover, select } = require('../lib/discover');
 const { loadModule } = require('../lib/load');
-const { firebaseConfig } = require('../lib/env');
+const { firebaseConfig, hideEmulatorHost } = require('../lib/env');
 const { Runtime } = require('../lib/runtime');
 const hybrid = require('../lib/hybrid');
 
@@ -89,6 +89,9 @@ async function main() {
   // firebase-functions reads this to decide it is not being analysed by the deploy CLI.
   process.env.FUNCTIONS_CONTROL_API = process.env.FUNCTIONS_CONTROL_API || 'false';
 
+  if (!hideEmulatorHost(req)) {
+    console.error('kor-functions: this Firestore SDK is unknown; FIRESTORE_EMULATOR_HOST stays visible to the functions');
+  }
   const mod = await loadModule(req, path.resolve(source, pkg.main || 'index.js'));
   const all = discover(mod);
   const chosen = select(all, { only: o.only, except: o.except });
@@ -144,8 +147,9 @@ async function main() {
       if (stopping) process.exit(1);
       stopping = true;
       rt.stop();
-      // In-flight handlers get a grace period; the cursor was saved per page.
-      setTimeout(() => process.exit(0), 25000).unref();
+      // In-flight handlers get a grace period; the cursor was saved per page, and
+      // a schedule cut off here runs again on the next start.
+      setTimeout(() => process.exit(0), 50000).unref();
     });
   }
   await rt.start();

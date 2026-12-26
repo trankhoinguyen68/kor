@@ -50,6 +50,15 @@ window.runKorBrowserTest = async (port, longPolling) => {
     batch.delete(F.doc(A, `rooms/${R}/messages/m2`));
     ok(await code(batch.commit()) === 'ok', 'batch write');
 
+    // Past Firestore's 1 MiB per document and gRPC's default 4 MiB per message.
+    const long = 'đơn hàng '.repeat(170000);
+    const large = F.writeBatch(A);
+    for (const id of ['l1', 'l2', 'l3']) large.set(F.doc(A, `rooms/${R}/large/${id}`), { text: long });
+    const wrote = await code(large.commit());
+    ok(wrote === 'ok', 'batch of three 2 MB documents ' + wrote);
+    const l3 = await T(F.getDocFromServer(F.doc(B, `rooms/${R}/large/l3`)), 30000);
+    ok(l3.exists() && l3.data().text === long, 'a 2 MB document reads back whole');
+
     // The rules decide, exactly as for the native SDKs.
     ok(await code(F.setDoc(F.doc(E, `private/alice`), { x: 1 })) === 'permission-denied', 'write to another user refused');
     ok(await code(F.getDocFromServer(F.doc(E, `private/alice`))) === 'permission-denied', 'read of another user refused');

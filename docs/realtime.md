@@ -8,10 +8,11 @@ reads and commits:
 - **`Write`** — the native mobile SDKs (and firebase-js under Node) send their
   writes on this stream instead of `Commit`.
 
-Browsers are not covered yet: firebase-js in a browser speaks WebChannel, not
-gRPC (roadmap phase 5). Kor still has no authentication or security rules
-(phase 4), so these streams are only for trusted callers on loopback or a
-private network, like every other RPC.
+Browsers speak WebChannel instead of gRPC; kord serves the same two streams to
+them with `-client-web-listen`. On the main endpoint these streams are for
+trusted callers only, like every other RPC. Apps connect to the client endpoint,
+which authenticates them and applies the security rules: see
+[security.md](security.md).
 
 ## How changes reach a listener
 

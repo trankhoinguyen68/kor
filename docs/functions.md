@@ -49,7 +49,9 @@ trigger would mean reading every write in the database.
    encoding, `data.value` / `data.oldValue` as REST `Document`s) and calls the
    exported function. `firebase-functions` itself decodes the event and builds
    the snapshots, so `event.data`, `event.params` and `Change` objects are the
-   real SDK types.
+   real SDK types. On a create or a delete, `event.source` is the document's
+   name rather than the database's: versions before 7.4 build the missing
+   snapshot from it.
 4. The kind is derived from the images: no before means `created`, no after
    means `deleted`, and both means `updated`. A `written` trigger receives all
    three.
@@ -70,6 +72,17 @@ feed. A handler without `retry` is attempted once.
 
 The feed itself never drops an event: it is read below the low-water mark of
 in-flight transactions (see `0004_changelog.sql`).
+
+**Retention.** The feed keeps every event until told otherwise. With
+`-changelog-retention 168h` (`KORD_CHANGELOG_RETENTION`; at least `1h`) kord
+deletes older events every hour. A runtime that was down for longer than that
+misses the deleted ones, so leave room for your longest outage.
+
+**Restoring a backup into another Postgres cluster** neither replays old events
+nor hides new ones: kord notices the move at startup and numbers new events
+after every cursor it ever handed out (see `0007_feed_epoch.sql`). Start kord on
+the restored database before the runtime reads from it. If the state file was
+kept, events in the backup that it had not handled yet are delivered.
 
 ## Schedules
 
@@ -164,6 +177,18 @@ Deploy the functions it serves **off** Cloud Functions in the same change
 write that still lands on Google, and Google's copy fires on writes Kor never
 sees.
 
+### Limits and restarts
+
+- `timeoutSeconds` holds (60 when the code sets none). A function past it counts
+  as failed; there is no instance to throw away, so its code runs on, but
+  nothing waits for it and a schedule's next slot is free.
+- A schedule missed while the runtime was down for less than an hour runs once
+  on start. A run cut off by a stop or crash runs again once.
+- On SIGTERM running handlers get 50 seconds. Give the service manager more
+  than that.
+- `FIRESTORE_EMULATOR_HOST` is there for the Firestore SDK only. The code does
+  not see it, so a check for "am I under the emulator" says no.
+
 Metrics on `--metrics`: `kor_functions_events_total`,
 `kor_functions_invocations_total`, `kor_functions_failures_total`,
 `kor_functions_events_without_images_total`,
@@ -176,6 +201,8 @@ Metrics on `--metrics`: `kor_functions_events_total`,
 cd functions && npm test                       # pattern, cron, discovery units
 FIREBASE_NODE_MODULES=/path/to/functions/node_modules functions/test/e2e/run.sh
 ```
+
+`firebase-functions` 5, 6 and 7 pass it; CI runs 6 and 7.
 
 The end-to-end suite builds kord, starts two of them on a throwaway Postgres
 (the second stands in for Google Firestore), runs a fixture codebase through

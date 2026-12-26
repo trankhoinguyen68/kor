@@ -4,11 +4,8 @@
 FROM node:22-alpine AS userfns-build
 WORKDIR /app/user
 COPY --from=userfns . .
-# Cài lại trong container, rồi build nếu là TypeScript.
-RUN rm -rf node_modules .env .env.* .secret.local \
- && if [ -f package-lock.json ]; then npm ci; else npm install; fi \
- && npm run build --if-present \
- && npm prune --omit=dev
+COPY selfhost/build-functions.sh /build-functions.sh
+RUN sh /build-functions.sh
 
 FROM node:22-alpine
 WORKDIR /app/user

@@ -15,7 +15,32 @@ import (
 // and keeping one source avoids the two drifting.
 
 type fileConfig struct {
-	Indexes []fileIndex `json:"indexes"`
+	Indexes        []fileIndex `json:"indexes"`
+	FieldOverrides []struct {
+		CollectionGroup string `json:"collectionGroup"`
+		FieldPath       string `json:"fieldPath"`
+		TTL             bool   `json:"ttl"`
+	} `json:"fieldOverrides"`
+}
+
+// TTL is a time-to-live policy: the field that says when a document expires.
+type TTL struct {
+	CollectionID, Field string
+}
+
+// ParseTTL reads the TTL policies of a firestore.indexes.json.
+func ParseTTL(r io.Reader) ([]TTL, error) {
+	var cfg fileConfig
+	if err := json.NewDecoder(r).Decode(&cfg); err != nil {
+		return nil, fmt.Errorf("index: parse config: %w", err)
+	}
+	var out []TTL
+	for _, o := range cfg.FieldOverrides {
+		if o.TTL && o.CollectionGroup != "" && o.FieldPath != "" {
+			out = append(out, TTL{o.CollectionGroup, o.FieldPath})
+		}
+	}
+	return out, nil
 }
 
 type fileIndex struct {

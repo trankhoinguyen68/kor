@@ -1,0 +1,6 @@
+# Mọi tên miền còn lại; service web tự từ chối tên không có trong WEB_DOMAINS.
+http:// {
+	reverse_proxy web:8080 {
+		import cho
+	}
+}

@@ -4,6 +4,7 @@ package e2e
 
 import (
 	"context"
+	"log/slog"
 	"net"
 	"testing"
 	"time"
@@ -36,7 +37,7 @@ func startKord(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	g := grpc.NewServer()
+	g := grpc.NewServer(rpc.ServerOptions(slog.Default())...)
 	rpc.New(st).Register(g)
 	go func() { _ = g.Serve(lis) }()
 	t.Cleanup(g.Stop)
