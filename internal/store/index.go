@@ -216,81 +216,111 @@ const backfillBatch = 500
 // commit is writing the collection, and every commit after the first batch knows
 // the index (see currentIndexes), so no write falls between the two.
 func (s *Store) BackfillIndex(ctx context.Context, d index.Def) (int64, error) {
-	if _, err := s.Pool.Exec(ctx, `
-		INSERT INTO index_defs (index_id, collection_id, spec, is_group)
-		VALUES ($1, $2, $3, $4)
-		ON CONFLICT (index_id) DO NOTHING`, d.ID(), d.CollectionID, d.Spec(), d.Group); err != nil {
-		return 0, fmt.Errorf("store: register index %q: %w", d.Spec(), err)
+	n, err := s.BackfillIndexes(ctx, []index.Def{d})
+	if err != nil {
+		return 0, err
 	}
-	var total int64
+	return n[0], nil
+}
+
+// BackfillIndexes is BackfillIndex for several indexes of one collection. The
+// documents are read once for all of them, which is most of the work. It returns
+// how many entries each has.
+func (s *Store) BackfillIndexes(ctx context.Context, defs []index.Def) ([]int64, error) {
+	if len(defs) == 0 {
+		return nil, nil
+	}
+	coll := defs[0].CollectionID
+	for _, d := range defs {
+		if d.CollectionID != coll {
+			return nil, fmt.Errorf("store: backfill: %s and %s are different collections", coll, d.CollectionID)
+		}
+		if _, err := s.Pool.Exec(ctx, `
+			INSERT INTO index_defs (index_id, collection_id, spec, is_group)
+			VALUES ($1, $2, $3, $4)
+			ON CONFLICT (index_id) DO NOTHING`, d.ID(), d.CollectionID, d.Spec(), d.Group); err != nil {
+			return nil, fmt.Errorf("store: register index %q: %w", d.Spec(), err)
+		}
+	}
+	total := make([]int64, len(defs))
 	after := ""
 	for {
 		n := 0
-		if err := s.withCollection(ctx, d.CollectionID, func(tx pgx.Tx) error {
-			last, docs, entries, err := backfillPage(ctx, tx, d, after)
-			after, n, total = last, docs, total+entries
+		if err := s.withCollection(ctx, coll, func(tx pgx.Tx) error {
+			last, docs, entries, err := backfillPage(ctx, tx, defs, after)
+			after, n = last, docs
+			for i := range entries {
+				total[i] += entries[i]
+			}
 			return err
 		}); err != nil {
-			return 0, fmt.Errorf("store: backfill %s: %w", d.Spec(), err)
+			return nil, fmt.Errorf("store: backfill %s: %w", coll, err)
 		}
 		if n < backfillBatch {
 			break
 		}
 	}
-	// Entries of documents that no longer exist, left by an index that was not
-	// maintained for a while.
-	if _, err := s.Pool.Exec(ctx, `
-		WITH o AS (DELETE FROM index_overflow e WHERE index_id = $1
-			AND NOT EXISTS (SELECT 1 FROM documents d WHERE d.name = e.doc_name))
-		DELETE FROM index_entries e WHERE index_id = $1
-			AND NOT EXISTS (SELECT 1 FROM documents d WHERE d.name = e.doc_name)`, d.ID()); err != nil {
-		return 0, fmt.Errorf("store: backfill clean-up: %w", err)
-	}
-	if err := s.MarkIndexReady(ctx, d); err != nil {
-		return 0, err
+	for _, d := range defs {
+		// Entries of documents that no longer exist, left by an index that was
+		// not maintained for a while.
+		if _, err := s.Pool.Exec(ctx, `
+			WITH o AS (DELETE FROM index_overflow e WHERE index_id = $1
+				AND NOT EXISTS (SELECT 1 FROM documents d WHERE d.name = e.doc_name))
+			DELETE FROM index_entries e WHERE index_id = $1
+				AND NOT EXISTS (SELECT 1 FROM documents d WHERE d.name = e.doc_name)`, d.ID()); err != nil {
+			return nil, fmt.Errorf("store: backfill clean-up: %w", err)
+		}
+		if err := s.MarkIndexReady(ctx, d); err != nil {
+			return nil, err
+		}
 	}
 	return total, nil
 }
 
 // backfillPage indexes the documents that follow after, and returns the last
-// one's name, how many there were and how many entries they have.
-func backfillPage(ctx context.Context, tx pgx.Tx, d index.Def, after string) (last string, docs int, entries int64, err error) {
+// one's name, how many there were and how many entries they have in each index.
+func backfillPage(ctx context.Context, tx pgx.Tx, defs []index.Def, after string) (last string, docs int, entries []int64, err error) {
 	rows, err := tx.Query(ctx, `SELECT `+docColumns+` FROM documents
-		WHERE collection_id = $1 AND name > $2 ORDER BY name LIMIT $3`, d.CollectionID, after, backfillBatch)
+		WHERE collection_id = $1 AND name > $2 ORDER BY name LIMIT $3`, defs[0].CollectionID, after, backfillBatch)
 	if err != nil {
-		return after, 0, 0, err
+		return after, 0, nil, err
 	}
 	defer rows.Close()
-	var all, names, long []string
-	var keys [][]byte
+	var all []string
+	names, long, keys := make([][]string, len(defs)), make([][]string, len(defs)), make([][][]byte, len(defs))
 	for rows.Next() {
 		doc, err := scanDoc(rows)
 		if err != nil {
-			return after, 0, 0, err
+			return after, 0, nil, err
 		}
 		all = append(all, doc.Name)
-		ks := d.Keys(doc.Name, doc.Fields)
-		if !fitsIndex(ks, doc.Name) {
-			long = append(long, doc.Name)
-			continue
-		}
-		for _, k := range ks {
-			keys, names = append(keys, k), append(names, doc.Name)
+		for i, d := range defs {
+			ks := d.Keys(doc.Name, doc.Fields)
+			if !fitsIndex(ks, doc.Name) {
+				long[i] = append(long[i], doc.Name)
+				continue
+			}
+			for _, k := range ks {
+				keys[i], names[i] = append(keys[i], k), append(names[i], doc.Name)
+			}
 		}
 	}
 	if err := rows.Err(); err != nil || len(all) == 0 {
-		return after, 0, 0, err
+		return after, 0, nil, err
 	}
 	batch := &pgx.Batch{}
-	batch.Queue(`DELETE FROM index_entries WHERE index_id = $1 AND doc_name = ANY($2)`, d.ID(), all)
-	batch.Queue(`DELETE FROM index_overflow WHERE index_id = $1 AND doc_name = ANY($2)`, d.ID(), all)
-	batch.Queue(`INSERT INTO index_entries (index_id, key, doc_name)
-		SELECT $1, k, n FROM unnest($2::bytea[], $3::text[]) AS e(k, n) ON CONFLICT DO NOTHING`, d.ID(), keys, names)
-	batch.Queue(`INSERT INTO index_overflow (index_id, doc_name) SELECT $1, unnest($2::text[])`, d.ID(), long)
-	if err := tx.SendBatch(ctx, batch).Close(); err != nil {
-		return after, 0, 0, err
+	for i, d := range defs {
+		batch.Queue(`DELETE FROM index_entries WHERE index_id = $1 AND doc_name = ANY($2)`, d.ID(), all)
+		batch.Queue(`DELETE FROM index_overflow WHERE index_id = $1 AND doc_name = ANY($2)`, d.ID(), all)
+		batch.Queue(`INSERT INTO index_entries (index_id, key, doc_name)
+			SELECT $1, k, n FROM unnest($2::bytea[], $3::text[]) AS e(k, n) ON CONFLICT DO NOTHING`, d.ID(), keys[i], names[i])
+		batch.Queue(`INSERT INTO index_overflow (index_id, doc_name) SELECT $1, unnest($2::text[])`, d.ID(), long[i])
+		entries = append(entries, int64(len(keys[i])))
 	}
-	return all[len(all)-1], len(all), int64(len(keys)), nil
+	if err := tx.SendBatch(ctx, batch).Close(); err != nil {
+		return after, 0, nil, err
+	}
+	return all[len(all)-1], len(all), entries, nil
 }
 
 // indexUsable reports whether an index can answer a query, as the database has

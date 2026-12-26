@@ -259,12 +259,23 @@ func runIndexBackfill(args []string) {
 		fmt.Println("nothing to backfill")
 		return
 	}
-	for _, d := range todo {
-		n, err := s.BackfillIndex(ctx, d)
-		if err != nil {
-			fatal("backfill %s: %v", d.Spec(), err)
+	for len(todo) > 0 {
+		var defs, rest []index.Def
+		for _, d := range todo {
+			if d.CollectionID == todo[0].CollectionID {
+				defs = append(defs, d)
+			} else {
+				rest = append(rest, d)
+			}
 		}
-		fmt.Printf("ready  %12d entries  %s\n", n, d.Spec())
+		todo = rest
+		n, err := s.BackfillIndexes(ctx, defs)
+		if err != nil {
+			fatal("%v", err)
+		}
+		for i, d := range defs {
+			fmt.Printf("ready  %12d entries  %s\n", n[i], d.Spec())
+		}
 	}
 }
 

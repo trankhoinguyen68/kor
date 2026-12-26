@@ -83,6 +83,8 @@ func main() {
 		"requests per second one address may make on the client endpoint (bursts of five times that), told apart by X-Forwarded-For. 0 = unlimited")
 	retention := flag.String("changelog-retention", envOr("KORD_CHANGELOG_RETENTION", "0"),
 		"delete change-feed events older than this (e.g. 168h; at least 1h). A trigger runtime that is down for longer misses events. 0 = keep everything")
+	autoIndex := flag.Bool("auto-index", envOr("KORD_AUTO_INDEX", "1") == "1",
+		"build an index for a query that keeps reading a whole large collection")
 	flag.Parse()
 
 	var level slog.Level
@@ -146,6 +148,9 @@ func main() {
 		log.Warn("loading composite indexes", "err", err, "ready", n)
 	} else if n > 0 {
 		log.Info("composite indexes loaded", "ready", n)
+	}
+	if *autoIndex {
+		go st.AutoIndex(ctx, log)
 	}
 	// Vector indexes load in the background; queries that need one wait for it.
 	if err := st.LoadVectorIndexes(ctx); err != nil {

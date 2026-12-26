@@ -5,12 +5,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
+	"slices"
 	"strings"
 	"time"
 
 	pb "cloud.google.com/go/firestore/apiv1/firestorepb"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/omelas-tech/kor/internal/query"
@@ -145,6 +148,8 @@ type watchTarget struct {
 	// (a delete pulls the next one into the window), so the query re-runs and
 	// diffs instead of judging the changed document alone.
 	rerun bool
+	// key names the query, for sharing its result.
+	key string
 }
 
 func (l *listener) handleRequest(ctx context.Context, r *pb.ListenRequest) error {
@@ -185,6 +190,11 @@ func (l *listener) addTarget(ctx context.Context, pt *pb.Target) error {
 		}
 		if parseErr == nil {
 			wt.rerun = wt.q.Limit >= 0 || wt.q.Offset > 0
+			b, err := proto.MarshalOptions{Deterministic: true}.Marshal(tt.Query)
+			if err != nil {
+				return status.Errorf(codes.Internal, "kor: listen: %v", err)
+			}
+			wt.key = "query:" + string(b)
 		}
 	case *pb.Target_Documents:
 		wt.docs = map[string]bool{}
@@ -285,11 +295,30 @@ func (l *listener) current(ctx context.Context, wt *watchTarget) ([]*store.Doc, 
 		}
 		return out, nil
 	}
-	var out []*store.Doc
-	err := l.srv.store.RunQuery(ctx, wt.q, func(d *store.Doc) error {
-		out = append(out, d)
-		return nil
+	run := func(ctx context.Context) ([]*store.Doc, error) {
+		var out []*store.Doc
+		err := l.srv.store.RunQuery(ctx, wt.q, func(d *store.Doc) error {
+			out = append(out, d)
+			return nil
+		})
+		return out, err
+	}
+	if len(wt.q.Projection) > 0 {
+		return run(ctx) // projecting may write to the documents
+	}
+	return l.srv.shared.do(ctx, wt.key, run)
+}
+
+// read returns the named documents that exist.
+func (l *listener) read(ctx context.Context, names []string) (map[string]*store.Doc, error) {
+	docs, err := l.srv.shared.do(ctx, "docs:"+strings.Join(names, "\x00"), func(ctx context.Context) ([]*store.Doc, error) {
+		found, err := l.srv.store.GetDocuments(ctx, names)
+		return slices.Collect(maps.Values(found)), err
 	})
+	out := make(map[string]*store.Doc, len(docs))
+	for _, d := range docs {
+		out[d.Name] = d
+	}
 	return out, err
 }
 
@@ -317,13 +346,16 @@ func (l *listener) apply(ctx context.Context, batch []store.Change) error {
 	}
 	// Current state, not the event's: the feed carries no data by default,
 	// and re-reading converges however many events were coalesced.
-	docs, err := l.srv.store.GetDocuments(ctx, names)
+	docs, err := l.read(ctx, names)
 	if err != nil {
 		return err
 	}
 	changed := false
 	for wt, ns := range relevant {
 		var c bool
+		if wt.rerun && !wt.affected(ns, docs) {
+			continue
+		}
 		if wt.rerun {
 			c, err = l.rediff(ctx, wt, docs)
 		} else {
@@ -346,12 +378,34 @@ func (l *listener) apply(ctx context.Context, batch []store.Change) error {
 	return l.consistent(l.nextToken())
 }
 
+// affected reports whether changes to names can alter a limited query's result:
+// one of them is in it, or matches now and may belong in it. A document that was
+// matching beyond the limit and no longer is changes nothing. With an offset it
+// does, by moving the others up.
+func (wt *watchTarget) affected(names []string, docs map[string]*store.Doc) bool {
+	if wt.q.Offset > 0 {
+		return true
+	}
+	for _, n := range names {
+		if _, had := wt.known[n]; had || wt.matches(docs[n]) {
+			return true
+		}
+	}
+	return false
+}
+
+// matches reports whether d satisfies the target's query, limit aside. d may be
+// nil: a document that does not exist.
+func (wt *watchTarget) matches(d *store.Doc) bool {
+	return d != nil && wt.q.Matches(d.Name, d.Fields) && wt.q.InCursorRange(wt.q.OrderKey(d.Name, d.Fields))
+}
+
 // judge decides membership from each changed document alone.
 func (l *listener) judge(ctx context.Context, wt *watchTarget, names []string, docs map[string]*store.Doc) (bool, error) {
 	changed := false
 	for _, n := range names {
 		d := docs[n]
-		in := d != nil && (wt.q == nil || (wt.q.Matches(d.Name, d.Fields) && wt.q.InCursorRange(wt.q.OrderKey(d.Name, d.Fields))))
+		in := d != nil && (wt.q == nil || wt.matches(d))
 		c, err := l.reconcile(ctx, wt, n, d, in)
 		if err != nil {
 			return false, err

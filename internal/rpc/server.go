@@ -28,9 +28,10 @@ const KeepTimesHeader = "x-kor-keep-times"
 // Server implements pb.FirestoreServer.
 type Server struct {
 	pb.UnimplementedFirestoreServer
-	store *store.Store
-	hub   *hub
-	sec   *security // nil on the trusted endpoint
+	store  *store.Store
+	hub    *hub
+	shared sharer
+	sec    *security // nil on the trusted endpoint
 }
 
 // writeGuard returns the commit guard for the caller (nil when trusted).

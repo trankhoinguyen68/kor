@@ -91,6 +91,8 @@ services:
       # Xoá nhật ký thay đổi cũ hơn mức này. Trigger tắt lâu hơn thì sót sự kiện.
       KORD_CHANGELOG_RETENTION: ${CHANGELOG_RETENTION:-168h}
       GOMEMLIMIT: ${KORD_GOMEMLIMIT:-}
+      # Tự dựng index cho query cứ phải đọc cả một bảng lớn. 0 = tắt.
+      KORD_AUTO_INDEX: ${KORD_AUTO_INDEX:-1}
     mem_limit: ${KORD_MEMORY:-0}
     stop_grace_period: 20s
     ports:

@@ -107,7 +107,10 @@ func (s *Store) runNameOrdered(ctx context.Context, db querier, q *query.Query, 
 
 	skipped := int32(0)
 	emitted := int32(0)
+	scanned := 0
+	defer func() { s.noteScan(q, scanned, int(emitted)) }()
 	for rows.Next() {
+		scanned++
 		doc, err := scanDoc(rows)
 		if err != nil {
 			return err
@@ -151,7 +154,22 @@ func (s *Store) runGeneral(ctx context.Context, db querier, q *query.Query, wher
 		key []*pb.Value
 	}
 	var entries []entry
+	// A stable sort, so that cutting the list short on the way keeps exactly
+	// what sorting all of it would have kept.
+	order := func() {
+		sort.SliceStable(entries, func(i, j int) bool {
+			return q.CompareKeys(entries[i].key, entries[j].key) < 0
+		})
+	}
+	// Only the first offset+limit can be returned. Holding every match would
+	// take memory for the whole collection, once per query running.
+	keep := -1
+	if q.Limit >= 0 {
+		keep = int(q.Offset) + int(q.Limit)
+	}
+	scanned := 0
 	for rows.Next() {
+		scanned++
 		doc, err := scanDoc(rows)
 		if err != nil {
 			rows.Close()
@@ -165,15 +183,18 @@ func (s *Store) runGeneral(ctx context.Context, db querier, q *query.Query, wher
 			continue
 		}
 		entries = append(entries, entry{doc, key})
+		if keep >= 0 && len(entries) >= 2*keep+1000 {
+			order()
+			clear(entries[keep:])
+			entries = entries[:keep]
+		}
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
 		return err
 	}
 
-	sort.SliceStable(entries, func(i, j int) bool {
-		return q.CompareKeys(entries[i].key, entries[j].key) < 0
-	})
+	order()
 
 	start := int(q.Offset)
 	if start > len(entries) {
@@ -183,6 +204,7 @@ func (s *Store) runGeneral(ctx context.Context, db querier, q *query.Query, wher
 	if q.Limit >= 0 && start+int(q.Limit) < end {
 		end = start + int(q.Limit)
 	}
+	s.noteScan(q, scanned, end-start)
 	for _, e := range entries[start:end] {
 		if err := yield(e.doc); err != nil {
 			if err == ErrStop {

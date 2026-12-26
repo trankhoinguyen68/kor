@@ -32,6 +32,7 @@ type Store struct {
 	txns    txnRegistry
 	locks   docLocks
 	indexes indexRegistry
+	auto    autoIndex
 	// indexedQueries counts queries served from index_entries. See
 	// IndexedQueries: registered and actually-used are different claims.
 	indexedQueries atomic.Int64

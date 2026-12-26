@@ -133,6 +133,10 @@ Firestore semantics are re-evaluated in Go. The general path is the reference
 implementation: the planner declines any shape it cannot serve exactly, and
 the index path is diffed against both it and the Google emulator.
 
+Firestore indexes every single field by itself. kord instead builds the index a
+query needs once that query has read a whole large collection a few times
+([docs](docs/indexes.md#indexes-kord-builds-by-itself)).
+
 Honest gaps in the index path: the planner declines `OR` composites across
 different fields and a second inequality field. Both fall back to the general
 path, which answers them correctly.

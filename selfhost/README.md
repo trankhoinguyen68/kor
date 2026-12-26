@@ -136,7 +136,9 @@ Sửa file thì Kor tự nạp lại sau khoảng 5 giây (không thấy đổi 
 
 ### 2. Index (cho nhanh, không bắt buộc)
 
-Không có index thì query vẫn đúng, chỉ chậm khi dữ liệu lớn.
+Không có index thì query vẫn đúng, chỉ chậm khi dữ liệu lớn. File của Firebase chỉ ghi index ghép nhiều field;
+index một field (như `orderBy("createdAt")`) Firestore tự có. Ở đây `kord` tự dựng: query nào ba lần phải đọc cả
+một bảng lớn (từ 5.000 document) thì có index sau đó, nhật ký ghi `index ready`. Tắt bằng `KORD_AUTO_INDEX=0`.
 
 ```bash
 firebase firestore:indexes --project <project> > firestore.indexes.json
@@ -522,6 +524,20 @@ database, index, sao lưu tự động và khôi phục (cả sang một Postgre
 emulator Firestore cho kết quả **giống hệt** emulator 1.22.0 từng test một (bật
 `RULES_LIST_ABSENT_FIELDS=1`), và trên trình duyệt thì đăng nhập, bán hàng qua Cloud Function, xem dữ
 liệu đổi realtime đều chạy (đăng nhập qua emulator Auth).
+
+### Chạy tải
+
+Đo một lần, không nằm trong CI. Máy 4 nhân, 16 GB RAM, chạy chung cả PostgreSQL, `kord` và chương trình tạo tải;
+330.000 document giả, rules thật của một ứng dụng, dữ liệu nằm gọn trong RAM, không qua mạng hay HTTPS:
+
+| Thử | Kết quả |
+|---|---|
+| 1.000 người, mỗi người khoảng 2 giây một thao tác (85% đọc, 15% ghi) | 95% thao tác dưới 25 ms |
+| 200 luồng gửi liên tục không nghỉ | khoảng 1.150 thao tác/giây, 95% dưới 350 ms |
+| 100 luồng bán hàng cùng giành một bộ đếm | khoảng 400 đơn/giây, số không trùng, kho không lệch |
+| 1.000 màn hình realtime cùng mở, ghi 20 đơn/giây | thấy đơn mới sau 0,17 giây (95% dưới 0,31), không sót |
+| Dồn 5.000 document có trigger | chạy đủ 5.000 trong 7,6 giây |
+| Giết ngang `kord` rồi PostgreSQL khi đang ghi | không mất document nào đã báo ghi xong |
 
 ## Transaction khác Firestore chỗ nào
 

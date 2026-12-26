@@ -53,6 +53,25 @@ to them, and they need no backfill.
 
 ---
 
+## Indexes kord builds by itself
+
+Firestore indexes every single field automatically, so `firestore.indexes.json`
+lists only composites, and nothing in it tells you that
+`orderBy("createdAt").limit(50)` relies on an index too. Without one that query
+reads the whole collection every time.
+
+So kord watches for it. When a query reads at least 5,000 documents and ten times
+more than it returns, three times over, kord registers the index that query needs
+and backfills it in the background, one at a time, then logs `index ready`. An
+index registered with `apply` and never backfilled is finished the same way. A
+collection with 40 indexes gets no more.
+
+It shows in `kor index list` like any other, and can be dropped like any other; it
+comes back if the query does. `-auto-index=false` / `KORD_AUTO_INDEX=0` turns this
+off, for a store where every index is meant to be a decision.
+
+---
+
 ## Registering is not enabling
 
 `apply` registers. It does not backfill, and a registered index serves nothing:
@@ -71,6 +90,8 @@ separately from registration, and only a completed backfill sets it:
 ```bash
 kor index backfill -pg-dsn "$KORD_PG_DSN"      # every pending index
 ```
+
+Indexes of the same collection are filled together, reading its documents once.
 
 The backfill marks the index ready last, so an interrupted run leaves it pending
 rather than partially complete. It is safe on a live server: it works through the
