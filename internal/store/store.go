@@ -261,6 +261,9 @@ type GuardDoc struct {
 	Before, After *Doc
 	// ReadOnly: the commit only verifies this document, it does not write it.
 	ReadOnly bool
+	// Method is set when the write's exists precondition does not hold: what the
+	// write asked to do (create, update or delete), which Before cannot tell.
+	Method string
 }
 
 // GuardReader reads other documents for a guard: Get as committed before
@@ -444,8 +447,27 @@ func (s *Store) applyCommit(ctx context.Context, ws []*pb.Write, extraLocks []st
 	}
 
 	results := make([]*pb.WriteResult, 0, len(ws))
+	// A guarded commit whose exists precondition fails still asks the guard, on
+	// the terms the write was sent on, and reports the precondition only to a
+	// caller who was allowed the write. Otherwise the error would tell anyone
+	// which documents exist.
+	var unmet error
+	unmetMethod := map[string]string{}
 	for _, w := range ws {
 		name, _ := writes.TargetName(w)
+		if err := writes.CheckExists(states[name], w); err != nil && guard != nil {
+			if unmet == nil {
+				unmet = err
+			}
+			if _, verify := writes.VerifyName(w); verify {
+				continue // the guard decides it as a read
+			}
+			unmetMethod[name] = writes.MethodFor(w)
+			w = proto.Clone(w).(*pb.Write)
+			w.CurrentDocument = nil
+			states[name] = &writes.DocState{Name: name}
+			guardBefore[name] = nil
+		}
 		res, err := writes.Apply(states[name], w, commitTime)
 		if err != nil {
 			return nil, time.Time{}, err
@@ -463,10 +485,13 @@ func (s *Store) applyCommit(ctx context.Context, ws []*pb.Write, extraLocks []st
 		}
 		gds := make([]GuardDoc, 0, len(targets))
 		for _, name := range targets {
-			gds = append(gds, GuardDoc{Name: name, Before: guardBefore[name], After: stateDoc(states[name]), ReadOnly: !written[name]})
+			gds = append(gds, GuardDoc{Name: name, Before: guardBefore[name], After: stateDoc(states[name]), ReadOnly: !written[name], Method: unmetMethod[name]})
 		}
 		if err := guard(ctx, commitTime, gds, &guardReader{tx: tx, states: states}); err != nil {
 			return nil, time.Time{}, err
+		}
+		if unmet != nil {
+			return nil, time.Time{}, unmet
 		}
 	}
 
@@ -476,6 +501,9 @@ func (s *Store) applyCommit(ctx context.Context, ws []*pb.Write, extraLocks []st
 			continue
 		}
 		if st.Exists {
+			if err := value.CheckLimits(name, st.Fields); err != nil {
+				return nil, time.Time{}, status.Errorf(codes.InvalidArgument, "document %s: %v", name, err)
+			}
 			if err := value.CheckVectors(st.Fields); err != nil {
 				return nil, time.Time{}, status.Errorf(codes.InvalidArgument, "document %s: %v", name, err)
 			}
@@ -497,11 +525,6 @@ func (s *Store) applyCommit(ctx context.Context, ws []*pb.Write, extraLocks []st
 			}
 			if err := writeVectors(ctx, tx, name, p.CollectionID, vecs, stored); err != nil {
 				return nil, time.Time{}, err
-			}
-			if _, err := tx.Exec(ctx, `
-				INSERT INTO collections (parent_path, collection_id) VALUES ($1, $2)
-				ON CONFLICT DO NOTHING`, p.ParentPath, p.CollectionID); err != nil {
-				return nil, time.Time{}, fmt.Errorf("store: register collection: %w", err)
 			}
 			if err := s.refreshIndexEntries(ctx, tx, name, p.CollectionID, st.Fields, false); err != nil {
 				return nil, time.Time{}, err

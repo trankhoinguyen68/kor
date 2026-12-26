@@ -123,6 +123,15 @@ Semantics follow Firestore:
   commits only if every document in it is allowed.
 - `request.time` is the commit time.
 
+### Preconditions
+
+`update()` and `create()` carry a condition on whether the document exists.
+When it fails, the rules are asked first, and the caller sees `NOT_FOUND` or
+`ALREADY_EXISTS` only if they allow the write. Otherwise the answer is
+`PERMISSION_DENIED`, so a write cannot be used to find out which documents
+exist. A stale `update_time` is reported before the rules run, because SDK
+transactions depend on that error to retry.
+
 ### Queries
 
 Rules are not filters: a query is allowed only if the rule holds for every

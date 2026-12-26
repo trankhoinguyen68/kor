@@ -368,7 +368,7 @@ func (s *Store) IndexedMergedQueries() int64 { return s.indexedMerged.Load() }
 func (s *Store) IndexedContainsQueries() int64 { return s.indexedContains.Load() }
 
 // DropCollection removes every document in a collection, along with its index
-// entries and its registry row.
+// entries.
 //
 // This exists because an import can go wrong — interrupted, or pointed at the
 // wrong collection — and the only alternative is hand-written DELETE statements
@@ -424,15 +424,6 @@ func (s *Store) DropCollection(ctx context.Context, collectionID string, batch i
 		if progress != nil {
 			progress(total)
 		}
-	}
-	// Only now is the registry row safe to remove: a parent keeps its entry for
-	// as long as any document remains under it.
-	if _, err := s.Pool.Exec(ctx, `
-		DELETE FROM collections c WHERE c.collection_id = $1
-		  AND NOT EXISTS (SELECT 1 FROM documents d
-		                  WHERE d.collection_id = c.collection_id AND d.parent_path = c.parent_path)`,
-		collectionID); err != nil {
-		return total, fmt.Errorf("store: drop collection registry: %w", err)
 	}
 	return total, nil
 }

@@ -246,6 +246,9 @@ func (sec *security) guard(a map[string]any) store.Guard {
 			case d.After == nil:
 				method = "delete"
 			}
+			if d.Method != "" {
+				method = d.Method
+			}
 			req := rules.DocRequest(method, d.Name, a, commitTime, resourceOf(d.Before), resourceOf(d.After), g)
 			if !sec.decide(ctx, req, b) {
 				return errDenied

@@ -63,7 +63,8 @@ Working today (verified by tests against the real Go SDK — and by a
 production application's full API test suite passing against Kor unchanged):
 
 - Documents: create / set / merge (`MergeAll`) / update with field masks /
-  delete, preconditions (`exists`, `update_time`) with correct error codes
+  delete, preconditions (`exists`, `update_time`) with correct error codes, and
+  Firestore's size limits (1 MiB per document), which reject the whole commit
 - Field transforms: `serverTimestamp`, `increment` (saturating, mixed
   int/double), `maximum`/`minimum`, `arrayUnion`, `arrayRemove`
 - **Structured queries** (`RunQuery`): all filter operators (`==`, ranges

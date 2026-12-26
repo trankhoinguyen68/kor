@@ -349,27 +349,16 @@ func (s *Server) BatchGetDocuments(req *pb.BatchGetDocumentsRequest, stream pb.F
 	return nil
 }
 
-// ListCollectionIds lists the collection ids under a parent, from the
-// registry maintained on write.
+// ListCollectionIds lists the ids of the collections under a parent.
 func (s *Server) ListCollectionIds(ctx context.Context, req *pb.ListCollectionIdsRequest) (*pb.ListCollectionIdsResponse, error) {
 	if s.sec != nil {
 		return nil, errDenied // admin-only in Firestore too
 	}
-	rows, err := s.store.Pool.Query(ctx,
-		`SELECT collection_id FROM collections WHERE parent_path = $1 ORDER BY collection_id`, req.GetParent())
+	ids, err := s.store.ListCollectionIDs(ctx, req.GetParent())
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var resp pb.ListCollectionIdsResponse
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
-		}
-		resp.CollectionIds = append(resp.CollectionIds, id)
-	}
-	return &resp, rows.Err()
+	return &pb.ListCollectionIdsResponse{CollectionIds: ids}, nil
 }
 
 func docProto(doc *store.Doc) (*pb.Document, error) {
