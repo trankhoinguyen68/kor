@@ -31,7 +31,7 @@ func TestServeClientRefusesUnsafeConfigs(t *testing.T) {
 		"rules that do not parse":  {"127.0.0.1:0", bad, "p", "", false, ""},
 	}
 	for name, c := range cases {
-		stop, err := serveClient(context.Background(), log, trusted, c.addr, c.rules, c.project, c.cert, c.cert, c.unsigned, false)
+		stop, err := serveClient(context.Background(), log, trusted, c.addr, c.rules, c.project, c.cert, c.cert, c.unsigned, false, false, nil)
 		if err == nil {
 			stop()
 			t.Errorf("%s: started", name)
@@ -41,9 +41,19 @@ func TestServeClientRefusesUnsafeConfigs(t *testing.T) {
 			t.Errorf("%s: err %q, want it to mention %q", name, err, c.want)
 		}
 	}
-	stop, err := serveClient(context.Background(), log, trusted, "127.0.0.1:0", good, "p", "", "", true, false)
+	stop, err := serveClient(context.Background(), log, trusted, "127.0.0.1:0", good, "p", "", "", true, false, false, nil)
 	if err != nil {
 		t.Fatalf("loopback test config: %v", err)
 	}
 	stop()
+
+	stop, err = serveClient(context.Background(), log, trusted, "0.0.0.0:0", good, "p", "", "", false, false, true, nil)
+	if err != nil {
+		t.Fatalf("behind a proxy: %v", err)
+	}
+	stop()
+	if stop, err := serveClient(context.Background(), log, trusted, "0.0.0.0:0", good, "p", "", "", true, false, true, nil); err == nil {
+		stop()
+		t.Error("unsigned tokens accepted off-host behind a proxy")
+	}
 }

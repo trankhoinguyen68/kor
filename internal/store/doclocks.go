@@ -23,6 +23,9 @@ import (
 //   - any transaction locks a document that just cost another one its attempt.
 //     This covers code with its own retry loop around one-attempt transactions.
 //
+// A query locks its whole collection, under the same two conditions: what it
+// depends on includes documents that do not exist yet.
+//
 // Everything else stays lock-free.
 //
 // The locks only decide who goes first. Correctness still rests on the version
@@ -86,6 +89,17 @@ func (l *docLocks) contended(names []string) []string {
 		}
 	}
 	return out
+}
+
+// queryLock is the name a lock on everything in a collection goes by. It is no
+// document's name.
+func queryLock(collectionID string) string { return "?" + collectionID }
+
+// isHeld reports whether someone holds name.
+func (l *docLocks) isHeld(name string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.held[name] != nil
 }
 
 func (l *docLocks) idle() bool {
@@ -231,6 +245,10 @@ func (s *Store) lockWrites(ctx context.Context, owner string, ws []*pb.Write) {
 		}
 		if name, err := writes.TargetName(w); err == nil {
 			names = append(names, name)
+			// Writers do not exclude each other, so this one is only waited for.
+			if p, err := ParseDocumentName(name); err == nil && s.locks.isHeld(queryLock(p.CollectionID)) {
+				names = append(names, queryLock(p.CollectionID))
+			}
 		}
 	}
 	s.lockNames(ctx, owner, names)

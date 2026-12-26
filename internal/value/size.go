@@ -30,15 +30,21 @@ func CheckLimits(name string, fields map[string]*pb.Value) error {
 			return fmt.Errorf("the key path element name is longer than %d bytes", maxSegmentSize)
 		}
 	}
-	size, err := mapSize(fields)
+	size, err := DocumentSize(name, fields)
 	if err != nil {
 		return err
 	}
-	if size += nameSize(name) + 32; size > MaxDocumentSize {
+	if size > MaxDocumentSize {
 		return fmt.Errorf("cannot be written because its size (%d bytes) exceeds the maximum allowed size of %d bytes",
 			size, documentLimit)
 	}
 	return nil
+}
+
+// DocumentSize is the size of a document as Firestore counts it.
+func DocumentSize(name string, fields map[string]*pb.Value) (int, error) {
+	size, err := mapSize(fields)
+	return size + nameSize(name) + 32, err
 }
 
 // relativeName is a resource name without projects/P/databases/D/documents/.

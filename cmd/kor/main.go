@@ -4,6 +4,7 @@
 //	kor import -collection my_collection -project my-project -kor 127.0.0.1:6565 [-creds sa.json]
 //	kor export -collection my_collection -project my-project -kor 127.0.0.1:6565 [-creds sa.json] [-dry-run] [-rate 400]
 //	kor verify -collection my_collection -project my-project -kor 127.0.0.1:6565 [-creds sa.json] [-sample 0]
+//	kor <import|export|verify> -all -project my-project ...   the whole database
 //	kor mirror -project my-project -roots chats,comments -groups chats,messages,comments -state mirror.cursor
 //	kor bench  -collection my_collection -project my-project -pg-dsn postgres://... [-n 300]
 //	kor stats  -pg-dsn postgres://...
@@ -44,6 +45,10 @@ func main() {
 		}
 		runImport(os.Args[2:])
 	case "export":
+		if wantsAll(os.Args[2:]) {
+			runExportAll(os.Args[2:])
+			return
+		}
 		runExport(os.Args[2:])
 	case "verify":
 		if wantsAll(os.Args[2:]) {
@@ -61,13 +66,17 @@ func main() {
 		runBench(os.Args[2:])
 	case "mirror":
 		runMirror(os.Args[2:])
+	case "ttl":
+		runTTL(os.Args[2:])
+	case "health":
+		runHealth(os.Args[2:])
 	default:
 		usage()
 	}
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: kor <import|export|verify|mirror|stats|bench|index|drop> [flags]")
+	fmt.Fprintln(os.Stderr, "usage: kor <import|export|verify|mirror|stats|bench|index|ttl|drop|health> [flags]")
 	os.Exit(2)
 }
 
@@ -435,6 +444,9 @@ func runImport(args []string) {
 	}
 	if err := flush(); err != nil {
 		log.Fatalf("final flush: %v", err)
+	}
+	if *stateFile != "" {
+		_ = os.Remove(*stateFile) // left behind, the next run would start from the end
 	}
 	log.Printf("DONE: imported %d docs from %s/%s in %s (source scanned %d)",
 		imported, cf.project, cf.collection, time.Since(start).Round(time.Second), total)

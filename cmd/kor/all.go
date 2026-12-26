@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"os"
 	"slices"
 	"strings"
@@ -17,16 +18,24 @@ import (
 	"google.golang.org/api/option"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/wrapperspb"
+
+	"github.com/omelas-tech/kor/internal/rpc"
+	"github.com/omelas-tech/kor/internal/value"
 )
 
 // Whole-database copy: every document at every depth, subcollections included.
 //
 // It pages through the kindless "all descendants" query (the one
-// recursiveDelete uses), ordered by __name__, and writes the documents to Kor
-// exactly as they were read, so every value keeps its type. Document names stay
-// the same, which keeps reference values pointing where they did.
+// recursiveDelete uses), ordered by __name__, and writes the documents exactly
+// as they were read, so every value keeps its type. Document names stay the
+// same, which keeps reference values pointing where they did.
+//
+// The same copy runs both ways. Into Kor, documents also keep their create and
+// update times. Firestore sets those itself, so on the way back only documents
+// that differ are written: the rest keep the times they have there.
 
 func wantsAll(args []string) bool {
 	return slices.Contains(args, "-all") || slices.Contains(args, "--all")
@@ -35,19 +44,26 @@ func wantsAll(args []string) bool {
 type allFlags struct {
 	copyFlags
 	stateFile, resumeAfter string
+	prune, dryRun          bool
+	rate                   int
 }
 
 func parseAllFlags(name string, args []string) allFlags {
 	fs := flag.NewFlagSet(name, flag.ExitOnError)
 	var f allFlags
 	fs.Bool("all", true, "the whole database, subcollections included")
-	fs.StringVar(&f.project, "project", "", "source GCP project id (required)")
+	fs.StringVar(&f.project, "project", "", "GCP project id (required)")
 	databaseFlag(fs, &f.copyFlags)
 	fs.StringVar(&f.korAddr, "kor", "127.0.0.1:6565", "kord gRPC address")
-	fs.StringVar(&f.creds, "creds", os.Getenv("GOOGLE_APPLICATION_CREDENTIALS"), "service account JSON for the source project")
-	if name == "import" {
+	fs.StringVar(&f.creds, "creds", os.Getenv("GOOGLE_APPLICATION_CREDENTIALS"), "service account JSON for the project")
+	if name != "verify" {
+		fs.BoolVar(&f.prune, "prune", false, "afterwards, delete documents the source does not have")
+		fs.BoolVar(&f.dryRun, "dry-run", false, "read and report, write nothing")
 		fs.StringVar(&f.stateFile, "state", "", "path to a cursor state file (written per batch, read on start)")
 		fs.StringVar(&f.resumeAfter, "resume-after", "", "resume after this document path, e.g. users/abc (overrides state file)")
+	}
+	if name == "export" {
+		fs.IntVar(&f.rate, "rate", 400, "max documents written per second (0 = unlimited)")
 	}
 	_ = fs.Parse(args)
 	if f.project == "" {
@@ -77,7 +93,8 @@ func rawSource(ctx context.Context, f allFlags) *apiv1.Client {
 }
 
 func rawKor(ctx context.Context, f allFlags) *apiv1.Client {
-	conn, err := grpc.NewClient(f.korAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	conn, err := grpc.NewClient(f.korAddr, grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(math.MaxInt32)))
 	if err != nil {
 		log.Fatalf("dial kor: %v", err)
 	}
@@ -147,7 +164,21 @@ func runImportAll(args []string) {
 	src, dst := rawSource(ctx, f), rawKor(ctx, f)
 	defer src.Close()
 	defer dst.Close()
+	copyAll(metadata.AppendToOutgoingContext(ctx, rpc.KeepTimesHeader, "1"), f, src, dst, true)
+}
 
+func runExportAll(args []string) {
+	f := parseAllFlags("export", args)
+	ctx := context.Background()
+	src, dst := rawKor(ctx, f), rawSource(ctx, f)
+	defer src.Close()
+	defer dst.Close()
+	copyAll(ctx, f, src, dst, false)
+}
+
+// copyAll makes dst hold what src holds. Documents that are already the same are
+// left alone. With toKor, the same includes the create and update times.
+func copyAll(ctx context.Context, f allFlags, src, dst *apiv1.Client, toKor bool) {
 	root := f.documentsRoot()
 	after := ""
 	if f.resumeAfter != "" {
@@ -158,55 +189,174 @@ func runImportAll(args []string) {
 			log.Printf("resuming after %q from state file", after)
 		}
 	}
+	if f.dryRun {
+		log.Print("dry run: nothing is written")
+	}
 
 	// A commit stays well under the message limits of old and new kords.
 	const batchDocs, batchBytes = 200, 2 << 20
+	lim := newLimiter(f.rate)
 	var writes []*pb.Write
-	size, copied, start := 0, 0, time.Now()
+	size, read, written, tooLarge, start := 0, 0, 0, 0, time.Now()
 	collections := map[string]int{}
+	durable := after // every document up to here is in dst
 	flush := func() {
 		if len(writes) == 0 {
 			return
 		}
-		if _, err := dst.Commit(ctx, &pb.CommitRequest{
-			Database: "projects/" + f.project + "/databases/" + f.database,
-			Writes:   writes,
-		}); err != nil {
-			log.Fatalf("write to kor after %d documents: %v (re-run with -state to resume)", copied, err)
+		if !f.dryRun {
+			lim.wait(len(writes))
+			if err := commit(ctx, dst, f, writes); err != nil {
+				log.Fatalf("write after %d documents: %v (run again with -resume-after %q)",
+					written, err, strings.TrimPrefix(durable, root+"/"))
+			}
 		}
-		copied += len(writes)
-		if f.stateFile != "" {
-			_ = os.WriteFile(f.stateFile, []byte(writes[len(writes)-1].GetUpdate().GetName()), 0o644)
-		}
+		written += len(writes)
 		writes, size = nil, 0
 	}
 	for {
 		docs, err := sourcePage(ctx, src, root, after)
 		if err != nil {
-			log.Fatalf("read source after %q: %v", after, err)
+			log.Fatalf("read source: %v (run again with -resume-after %q)", err, strings.TrimPrefix(durable, root+"/"))
+		}
+		have := map[string]*pb.Document{}
+		for start := 0; start < len(docs); start += 20 {
+			for name, d := range fetchDocs(ctx, dst, f, docs[start:min(start+20, len(docs))]) {
+				have[name] = d
+			}
 		}
 		for _, d := range docs {
-			n := proto.Size(d)
+			read++
+			collections[collectionPattern(d.GetName(), root)]++
+			after = d.GetName()
+			if got, ok := have[d.GetName()]; ok && sameFields(d, got) && (!toKor || sameTimes(d, got)) {
+				continue
+			}
+			if !toKor {
+				if n, err := value.DocumentSize(d.GetName(), d.GetFields()); err != nil || n > 1<<20 {
+					tooLarge++
+					log.Printf("TOO LARGE for Firestore (%d bytes), not copied: %s", n, strings.TrimPrefix(d.GetName(), root+"/"))
+					continue
+				}
+			}
+			u := &pb.Document{Name: d.GetName(), Fields: d.GetFields()}
+			if toKor {
+				u.CreateTime, u.UpdateTime = d.GetCreateTime(), d.GetUpdateTime()
+			}
+			n := proto.Size(u)
 			if len(writes) >= batchDocs || (len(writes) > 0 && size+n > batchBytes) {
 				flush()
 			}
-			writes = append(writes, &pb.Write{Operation: &pb.Write_Update{
-				Update: &pb.Document{Name: d.GetName(), Fields: d.GetFields()},
-			}})
+			writes = append(writes, &pb.Write{Operation: &pb.Write_Update{Update: u}})
 			size += n
-			collections[collectionPattern(d.GetName(), root)]++
-			after = d.GetName()
 		}
 		flush()
+		durable = after
+		if f.stateFile != "" && !f.dryRun {
+			_ = os.WriteFile(f.stateFile, []byte(after), 0o644)
+		}
 		if len(docs) < allPageSize {
 			break
 		}
-		if copied%3000 == 0 {
-			log.Printf("copied %d documents (%.0f/s)", copied, float64(copied)/time.Since(start).Seconds())
+		if read%3000 == 0 {
+			log.Printf("read %d documents, wrote %d (%.0f/s)", read, written, float64(read)/time.Since(start).Seconds())
 		}
 	}
+	// Done: left behind, it would make the next run start from the end.
+	if f.stateFile != "" && !f.dryRun {
+		_ = os.Remove(f.stateFile)
+	}
 	printCollections(collections)
-	log.Printf("DONE: copied %d documents from %s/%s in %s", copied, f.project, f.database, time.Since(start).Round(time.Second))
+
+	extra := 0
+	if f.prune {
+		extra = pruneAll(ctx, f, src, dst, lim)
+	}
+	log.Printf("DONE: read %d documents of %s/%s, wrote %d, deleted %d in %s",
+		read, f.project, f.database, written, extra, time.Since(start).Round(time.Second))
+	if tooLarge > 0 {
+		log.Fatalf("%d documents are over Firestore's 1 MiB limit and were not copied", tooLarge)
+	}
+}
+
+// pruneAll deletes from dst the documents src does not have.
+func pruneAll(ctx context.Context, f allFlags, src, dst *apiv1.Client, lim *limiter) int {
+	// The wrong project or database would otherwise empty dst.
+	if first, err := sourcePage(ctx, src, f.documentsRoot(), ""); err != nil {
+		log.Fatalf("read source: %v", err)
+	} else if len(first) == 0 {
+		log.Fatal("the source is empty; refusing to delete everything")
+	}
+	deleted, verb := 0, "deleted"
+	if f.dryRun {
+		verb = "would delete"
+	}
+	eachExtra(ctx, f, src, dst, func(names []string) {
+		if !f.dryRun {
+			writes := make([]*pb.Write, len(names))
+			for i, name := range names {
+				writes[i] = &pb.Write{Operation: &pb.Write_Delete{Delete: name}}
+			}
+			lim.wait(len(names))
+			if err := commit(ctx, dst, f, writes); err != nil {
+				log.Fatalf("delete after %d documents: %v", deleted, err)
+			}
+		}
+		deleted += len(names)
+		for _, name := range names {
+			log.Printf("%s: %s", verb, strings.TrimPrefix(name, f.documentsRoot()+"/"))
+		}
+	})
+	return deleted
+}
+
+// eachExtra finds the documents dst has and src does not, asking src for each by
+// name so that the comparison does not depend on both ordering names alike.
+func eachExtra(ctx context.Context, f allFlags, src, dst *apiv1.Client, found func(names []string)) {
+	after := ""
+	for {
+		docs, err := sourcePage(ctx, dst, f.documentsRoot(), after)
+		if err != nil {
+			log.Fatalf("read destination after %q: %v", after, err)
+		}
+		if len(docs) == 0 {
+			return
+		}
+		after = docs[len(docs)-1].GetName()
+		var names []string
+		for start := 0; start < len(docs); start += 100 {
+			chunk := docs[start:min(start+100, len(docs))]
+			there := fetchNames(ctx, src, f, chunk)
+			for _, d := range chunk {
+				if _, ok := there[d.GetName()]; !ok {
+					names = append(names, d.GetName())
+				}
+			}
+		}
+		if len(names) > 0 {
+			found(names)
+		}
+		if len(docs) < allPageSize {
+			return
+		}
+	}
+}
+
+func commit(ctx context.Context, c *apiv1.Client, f allFlags, writes []*pb.Write) error {
+	_, err := c.Commit(ctx, &pb.CommitRequest{
+		Database: "projects/" + f.project + "/databases/" + f.database,
+		Writes:   writes,
+	})
+	return err
+}
+
+func sameFields(a, b *pb.Document) bool {
+	return proto.Equal(&pb.Document{Fields: a.GetFields()}, &pb.Document{Fields: b.GetFields()})
+}
+
+func sameTimes(a, b *pb.Document) bool {
+	return a.GetCreateTime().AsTime().Equal(b.GetCreateTime().AsTime()) &&
+		a.GetUpdateTime().AsTime().Equal(b.GetUpdateTime().AsTime())
 }
 
 func runVerifyAll(args []string) {
@@ -218,7 +368,8 @@ func runVerifyAll(args []string) {
 
 	root := f.documentsRoot()
 	after := ""
-	checked, missing, mismatch := 0, 0, 0
+	checked, missing, mismatch, times, extra := 0, 0, 0, 0, 0
+	report := func(what, name string) { log.Printf("%s: %s", what, strings.TrimPrefix(name, root+"/")) }
 	for {
 		docs, err := sourcePage(ctx, src, root, after)
 		if err != nil {
@@ -228,17 +379,21 @@ func runVerifyAll(args []string) {
 		// depend on the two sides ordering names alike.
 		for start := 0; start < len(docs); start += 20 {
 			chunk := docs[start:min(start+20, len(docs))]
-			got := korDocs(ctx, dst, f, chunk)
+			got := fetchDocs(ctx, dst, f, chunk)
 			for _, d := range chunk {
 				checked++
 				k, ok := got[d.GetName()]
 				switch {
 				case !ok:
 					missing++
-					log.Printf("missing: %s", strings.TrimPrefix(d.GetName(), root+"/"))
-				case !proto.Equal(&pb.Document{Fields: d.GetFields()}, &pb.Document{Fields: k.GetFields()}):
+					report("missing", d.GetName())
+				case !sameFields(d, k):
 					mismatch++
-					log.Printf("different: %s", strings.TrimPrefix(d.GetName(), root+"/"))
+					report("different", d.GetName())
+				case !sameTimes(d, k):
+					if times++; times <= 20 {
+						report("different create or update time", d.GetName())
+					}
 				}
 			}
 		}
@@ -247,32 +402,59 @@ func runVerifyAll(args []string) {
 		}
 		after = docs[len(docs)-1].GetName()
 	}
-	log.Printf("DONE: checked %d documents, missing=%d mismatch=%d", checked, missing, mismatch)
-	if missing+mismatch > 0 {
+	eachExtra(ctx, f, src, dst, func(names []string) {
+		extra += len(names)
+		for _, name := range names {
+			report("only in kor", name)
+		}
+	})
+	log.Printf("DONE: checked %d documents, missing=%d mismatch=%d extra=%d times=%d", checked, missing, mismatch, extra, times)
+	if missing+mismatch+extra+times > 0 {
 		os.Exit(1)
 	}
 }
 
-func korDocs(ctx context.Context, dst *apiv1.Client, f allFlags, docs []*pb.Document) map[string]*pb.Document {
-	names := make([]string, len(docs))
-	for i, d := range docs {
-		names[i] = d.GetName()
+// fetchDocs reads the same-named documents from c, by name.
+func fetchDocs(ctx context.Context, c *apiv1.Client, f allFlags, docs []*pb.Document) map[string]*pb.Document {
+	return fetch(ctx, c, f, docs, nil)
+}
+
+// fetchNames is fetchDocs without the fields: it only says which exist.
+func fetchNames(ctx context.Context, c *apiv1.Client, f allFlags, docs []*pb.Document) map[string]*pb.Document {
+	return fetch(ctx, c, f, docs, &pb.DocumentMask{})
+}
+
+func fetch(ctx context.Context, c *apiv1.Client, f allFlags, docs []*pb.Document, mask *pb.DocumentMask) map[string]*pb.Document {
+	req := &pb.BatchGetDocumentsRequest{Database: "projects/" + f.project + "/databases/" + f.database, Mask: mask}
+	for _, d := range docs {
+		req.Documents = append(req.Documents, d.GetName())
 	}
-	stream, err := dst.BatchGetDocuments(ctx, &pb.BatchGetDocumentsRequest{
-		Database:  "projects/" + f.project + "/databases/" + f.database,
-		Documents: names,
-	})
+	var err error
+	for attempt := 1; attempt <= 6; attempt++ {
+		var out map[string]*pb.Document
+		if out, err = fetchOnce(ctx, c, req); err == nil {
+			return out
+		}
+		log.Printf("read documents failed (attempt %d): %v", attempt, err)
+		time.Sleep(time.Duration(attempt) * time.Second)
+	}
+	log.Fatalf("read documents: %v", err)
+	return nil
+}
+
+func fetchOnce(ctx context.Context, c *apiv1.Client, req *pb.BatchGetDocumentsRequest) (map[string]*pb.Document, error) {
+	stream, err := c.BatchGetDocuments(ctx, req)
 	if err != nil {
-		log.Fatalf("read kor: %v", err)
+		return nil, err
 	}
 	out := map[string]*pb.Document{}
 	for {
 		resp, err := stream.Recv()
 		if errors.Is(err, io.EOF) {
-			return out
+			return out, nil
 		}
 		if err != nil {
-			log.Fatalf("read kor: %v", err)
+			return nil, err
 		}
 		if d := resp.GetFound(); d != nil {
 			out[d.GetName()] = d

@@ -167,9 +167,16 @@ func (m *Mirror) followFirestore(ctx context.Context, group string) {
 				break
 			}
 			backoff = time.Second
-			if err := m.applyFromFirestore(ctx, snap.Changes); err != nil {
-				m.cfg.Log.Error("mirror: firestore → kor", "group", group, "err", err)
+			// The listener does not repeat a change, so one that is not applied
+			// is lost: keep trying. Applying it twice is harmless.
+			for {
+				err := m.applyFromFirestore(ctx, snap.Changes)
+				if err == nil || ctx.Err() != nil {
+					break
+				}
+				m.cfg.Log.Error("mirror: firestore → kor; trying again", "group", group, "err", err)
 				m.Stats.Errors.Add(1)
+				sleep(ctx, 2*time.Second)
 			}
 			if first {
 				first = false
@@ -251,6 +258,13 @@ func (m *Mirror) startCursor(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("mirror: feed head: %w", err)
 	}
 	m.cfg.Log.Info("mirror: starting kor feed at head", "cursor", head.Cursor)
+	// Saved now: stopped before the first change, the next start must not begin
+	// at a later head and skip what was written in between.
+	if m.cfg.StateFile != "" {
+		if err := os.WriteFile(m.cfg.StateFile, []byte(head.Cursor), 0o644); err != nil {
+			return "", fmt.Errorf("mirror: save cursor: %w", err)
+		}
+	}
 	return head.Cursor, nil
 }
 

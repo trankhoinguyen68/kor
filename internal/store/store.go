@@ -17,6 +17,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/omelas-tech/kor/internal/value"
 	"github.com/omelas-tech/kor/internal/writes"
@@ -117,54 +118,6 @@ func (s *Store) Close() {
 	s.Pool.Close()
 }
 
-func (s *Store) migrate(ctx context.Context) error {
-	_, err := s.Pool.Exec(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (
-		version int PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())`)
-	if err != nil {
-		return fmt.Errorf("store: init migrations table: %w", err)
-	}
-	entries, err := migrationsFS.ReadDir("migrations")
-	if err != nil {
-		return err
-	}
-	names := make([]string, 0, len(entries))
-	for _, e := range entries {
-		names = append(names, e.Name())
-	}
-	sort.Strings(names)
-	for i, name := range names {
-		version := i + 1
-		var exists bool
-		if err := s.Pool.QueryRow(ctx,
-			`SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version=$1)`, version).Scan(&exists); err != nil {
-			return err
-		}
-		if exists {
-			continue
-		}
-		sql, err := migrationsFS.ReadFile("migrations/" + name)
-		if err != nil {
-			return err
-		}
-		tx, err := s.Pool.Begin(ctx)
-		if err != nil {
-			return err
-		}
-		if _, err := tx.Exec(ctx, string(sql)); err != nil {
-			_ = tx.Rollback(ctx)
-			return fmt.Errorf("store: migration %s: %w", name, err)
-		}
-		if _, err := tx.Exec(ctx, `INSERT INTO schema_migrations (version) VALUES ($1)`, version); err != nil {
-			_ = tx.Rollback(ctx)
-			return err
-		}
-		if err := tx.Commit(ctx); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 // DocPath is a parsed document resource name.
 type DocPath struct {
 	Name         string // full resource name
@@ -251,7 +204,17 @@ func (s *Store) CommitGuarded(ctx context.Context, ws []*pb.Write, guard Guard) 
 	owner := string(newID())
 	defer s.locks.release(owner)
 	s.lockWrites(ctx, owner, ws)
-	return s.applyCommit(ctx, ws, nil, nil, nil, guard)
+	return s.applyCommit(ctx, ws, nil, nil, nil, guard, false)
+}
+
+// CommitImported is Commit for documents copied from another Firestore: an
+// update that carries create_time and update_time keeps them, because
+// applications compare those times with ones they stored.
+func (s *Store) CommitImported(ctx context.Context, ws []*pb.Write) ([]*pb.WriteResult, time.Time, error) {
+	owner := string(newID())
+	defer s.locks.release(owner)
+	s.lockWrites(ctx, owner, ws)
+	return s.applyCommit(ctx, ws, nil, nil, nil, nil, true)
 }
 
 // GuardDoc is one document a commit touches. Before and After are nil when
@@ -312,7 +275,7 @@ func stateDoc(st *writes.DocState) *Doc {
 // involved, then the union of write targets and extraLocks, each in canonical
 // order, verify recorded read versions and query results (ABORTED on drift),
 // apply writes, persist.
-func (s *Store) applyCommit(ctx context.Context, ws []*pb.Write, extraLocks []string, verify map[string]time.Time, queries []queryRead, guard Guard) ([]*pb.WriteResult, time.Time, error) {
+func (s *Store) applyCommit(ctx context.Context, ws []*pb.Write, extraLocks []string, verify map[string]time.Time, queries []queryRead, guard Guard, keepTimes bool) ([]*pb.WriteResult, time.Time, error) {
 	// Collect and lock target documents in canonical order (deadlock safety).
 	targets := make([]string, 0, len(ws))
 	paths := map[string]DocPath{}
@@ -487,6 +450,12 @@ func (s *Store) applyCommit(ctx context.Context, ws []*pb.Write, extraLocks []st
 		if err != nil {
 			return nil, time.Time{}, err
 		}
+		if u := w.GetUpdate(); keepTimes && u.GetCreateTime().IsValid() && u.GetUpdateTime().IsValid() {
+			st := states[name]
+			st.CreateTime = u.GetCreateTime().AsTime().Truncate(time.Microsecond)
+			st.UpdateTime = u.GetUpdateTime().AsTime().Truncate(time.Microsecond)
+			res.UpdateTime = timestamppb.New(st.UpdateTime)
+		}
 		results = append(results, res)
 	}
 
@@ -530,7 +499,7 @@ func (s *Store) applyCommit(ctx context.Context, ws []*pb.Write, extraLocks []st
 			if _, err := tx.Exec(ctx, `
 				INSERT INTO documents (name, parent_path, collection_id, doc_id, data, create_time, update_time, has_vectors)
 				VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-				ON CONFLICT (name) DO UPDATE SET data = $5, update_time = $7, has_vectors = $8`,
+				ON CONFLICT (name) DO UPDATE SET data = $5, create_time = $6, update_time = $7, has_vectors = $8`,
 				name, p.ParentPath, p.CollectionID, p.DocID, data, st.CreateTime, st.UpdateTime, len(vecs) > 0); err != nil {
 				return nil, time.Time{}, fmt.Errorf("store: upsert %s: %w", name, err)
 			}

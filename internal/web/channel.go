@@ -71,6 +71,7 @@ type session struct {
 	polling  int
 	lastPoll time.Time
 	in       chan []byte
+	closed   func() // gives the caller's place back
 }
 
 func (s *session) push(payload []byte) {
@@ -135,6 +136,12 @@ func (ss *sessions) get(id string) *session {
 	return ss.m[id]
 }
 
+func (ss *sessions) count() int {
+	ss.mu.Lock()
+	defer ss.mu.Unlock()
+	return len(ss.m)
+}
+
 func (ss *sessions) add(s *session) {
 	ss.once.Do(func() { go ss.reap() })
 	ss.mu.Lock()
@@ -150,6 +157,7 @@ func (ss *sessions) remove(id string) {
 	ss.mu.Unlock()
 	if s != nil {
 		s.cancel()
+		s.closed()
 		webSessions.Dec()
 	}
 }
@@ -237,8 +245,8 @@ func parseHeaders(s string) map[string]string {
 // messages extracts req<N>___data__ payloads from a forward-channel body,
 // with the offset of the first one. The opening request also carries the
 // SDK's headers (Authorization among them) as a "headers" field.
-func messages(w http.ResponseWriter, r *http.Request) (int, [][]byte, url.Values, error) {
-	body, err := readBody(w, r)
+func (g *gateway) messages(w http.ResponseWriter, r *http.Request) (int, [][]byte, url.Values, error) {
+	body, err := g.readBody(w, r)
 	if err != nil {
 		return 0, nil, nil, err
 	}
@@ -286,7 +294,22 @@ func writeChunk(w io.Writer, body []byte) error {
 }
 
 func (g *gateway) open(w http.ResponseWriter, r *http.Request, q url.Values, method string) {
-	ofs, msgs, form, err := messages(w, r)
+	if g.sessions.count() >= maxSessions {
+		writeError(w, status.Error(codes.ResourceExhausted, "too many open sessions"))
+		return
+	}
+	closed, ok := g.opts.Limiter.Open(caller(r))
+	if !ok {
+		writeError(w, status.Error(codes.ResourceExhausted, "too many open sessions from this address"))
+		return
+	}
+	added := false
+	defer func() {
+		if !added {
+			closed()
+		}
+	}()
+	ofs, msgs, form, err := g.messages(w, r)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
@@ -299,7 +322,7 @@ func (g *gateway) open(w http.ResponseWriter, r *http.Request, q url.Values, met
 		authz = r.Header.Get("Authorization")
 	}
 	ctx, cancel := context.WithCancel(outgoing(context.Background(), authz))
-	s := &session{id: newSID(), ctx: ctx, cancel: cancel, wake: make(chan struct{}), in: make(chan []byte, 256), lastPoll: time.Now()}
+	s := &session{id: newSID(), ctx: ctx, cancel: cancel, wake: make(chan struct{}), in: make(chan []byte, 256), lastPoll: time.Now(), closed: closed}
 	s.push([]byte(fmt.Sprintf(`["c",%q,"",8,14,%d]`, s.id, g.opts.Noop.Milliseconds())))
 	if err := g.startStream(ctx, s, method); err != nil {
 		cancel()
@@ -307,6 +330,7 @@ func (g *gateway) open(w http.ResponseWriter, r *http.Request, q url.Values, met
 		return
 	}
 	g.sessions.add(s)
+	added = true
 	s.accept(ofs, msgs)
 	w.Header().Set("X-HTTP-Session-Id", s.id)
 	frames, _, _ := s.after(-1)
@@ -324,7 +348,7 @@ func (g *gateway) forward(w http.ResponseWriter, r *http.Request, q url.Values, 
 	if aid, err := strconv.Atoi(q.Get("AID")); err == nil {
 		s.ack(aid)
 	}
-	ofs, msgs, _, err := messages(w, r)
+	ofs, msgs, _, err := g.messages(w, r)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return

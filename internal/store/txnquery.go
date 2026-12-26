@@ -40,7 +40,7 @@ func (r *txnRegistry) recordQuery(id []byte, read queryRead) error {
 	defer r.mu.Unlock()
 	e, ok := r.m[string(id)]
 	if !ok {
-		return status.Error(codes.InvalidArgument, "unknown or expired transaction")
+		return errExpiredTxn
 	}
 	e.queries = append(e.queries, read)
 	return nil
@@ -61,6 +61,7 @@ func (s *Store) RunTxnQuery(ctx context.Context, id []byte, q *query.Query, yiel
 	if err := checkTxnQuery(q); err != nil {
 		return err
 	}
+	s.LockTxnReads(ctx, id, []string{queryLock(q.CollectionID)})
 	var docs []*Doc
 	read := queryRead{q: q}
 	if err := s.txnView(ctx, id, func(tx pgx.Tx) error {
@@ -92,6 +93,7 @@ func (s *Store) RunTxnCount(ctx context.Context, id []byte, q *query.Query, upTo
 	if err := checkTxnQuery(q); err != nil {
 		return 0, err
 	}
+	s.LockTxnReads(ctx, id, []string{queryLock(q.CollectionID)})
 	var n int64
 	err := s.txnView(ctx, id, func(tx pgx.Tx) error {
 		var err error
@@ -129,6 +131,7 @@ func (s *Store) verifyQueries(ctx context.Context, tx pgx.Tx, reads []queryRead)
 			same = same && i == len(r.docs)
 		}
 		if !same {
+			s.locks.conflict(queryLock(r.q.CollectionID))
 			return status.Errorf(codes.Aborted,
 				"transaction contention: the result of a query on %q changed", r.q.CollectionID)
 		}

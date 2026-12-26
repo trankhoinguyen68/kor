@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -28,6 +29,7 @@ import (
 
 	"github.com/omelas-tech/kor/internal/auth"
 	"github.com/omelas-tech/kor/internal/feed"
+	"github.com/omelas-tech/kor/internal/limit"
 	"github.com/omelas-tech/kor/internal/rpc"
 	"github.com/omelas-tech/kor/internal/rules"
 	"github.com/omelas-tech/kor/internal/store"
@@ -45,6 +47,10 @@ const vectorCatchUpInterval = 5 * time.Second
 
 // pruneInterval is how often events past -changelog-retention are deleted.
 const pruneInterval = time.Hour
+
+// ttlInterval is how often documents past their TTL are deleted. Firestore takes
+// up to a day.
+const ttlInterval = 10 * time.Minute
 
 // drainTimeout is how long each endpoint lets requests in flight finish. Two
 // endpoints have to fit in the 10 s Docker waits before it kills the process.
@@ -71,6 +77,10 @@ func main() {
 		"client endpoint: in queries, rules see resource.data fields the query does not filter on as absent (as the Firestore emulator does); results are still checked one by one")
 	unsigned := flag.Bool("accept-unsigned-test-tokens", false,
 		"TESTS ONLY: accept unsigned (alg none) ID tokens, as the Firebase emulators issue. Anyone can then act as any user. Requires a loopback -client-listen")
+	behindProxy := flag.Bool("client-behind-proxy", os.Getenv("KORD_CLIENT_BEHIND_PROXY") == "1",
+		"let -client-listen and -client-web-listen bind a non-loopback address without TLS. Only for a private network whose one way in is a proxy that terminates TLS and sets X-Forwarded-For")
+	clientRate := flag.Float64("client-rate", envFloat("KORD_CLIENT_RATE", 200),
+		"requests per second one address may make on the client endpoint (bursts of five times that), told apart by X-Forwarded-For. 0 = unlimited")
 	retention := flag.String("changelog-retention", envOr("KORD_CHANGELOG_RETENTION", "0"),
 		"delete change-feed events older than this (e.g. 168h; at least 1h). A trigger runtime that is down for longer misses events. 0 = keep everything")
 	flag.Parse()
@@ -177,6 +187,23 @@ func main() {
 		}
 	}()
 
+	go func() {
+		t := time.NewTicker(ttlInterval)
+		defer t.Stop()
+		for {
+			if n, err := st.DeleteExpired(ctx, time.Now()); err != nil && ctx.Err() == nil {
+				log.Warn("deleting expired documents", "err", err)
+			} else if n > 0 {
+				log.Info("expired documents deleted", "documents", n)
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+			}
+		}
+	}()
+
 	if keepChanges > 0 {
 		go func() {
 			t := time.NewTicker(pruneInterval)
@@ -206,15 +233,16 @@ func main() {
 	trusted := rpc.New(st)
 	trusted.Register(g)
 
+	limiter := limit.Default(*clientRate)
 	if *clientListen != "" {
-		stopClient, err := serveClient(ctx, log, trusted, *clientListen, *rulesFile, *project, *tlsCert, *tlsKey, *unsigned, *absentFields)
+		stopClient, err := serveClient(ctx, log, trusted, *clientListen, *rulesFile, *project, *tlsCert, *tlsKey, *unsigned, *absentFields, *behindProxy, limiter)
 		if err != nil {
 			log.Error("refusing to start the client endpoint", "err", err)
 			os.Exit(2)
 		}
 		defer stopClient()
 		if *webListen != "" {
-			stopWeb, err := serveWeb(log, *webListen, *clientListen, *tlsCert != "", *webOrigins)
+			stopWeb, err := serveWeb(log, *webListen, *clientListen, *tlsCert != "", *webOrigins, *behindProxy, limiter)
 			if err != nil {
 				log.Error("refusing to start the browser transports", "err", err)
 				os.Exit(2)
@@ -227,7 +255,11 @@ func main() {
 	}
 	rpc.StartStatsReporter(ctx, log, time.Minute)
 	if *metricsAddr != "" {
-		metricsSrv := rpc.ServeMetrics(*metricsAddr, feed.Handler(st, log))
+		metricsSrv, err := rpc.ServeMetrics(*metricsAddr, st.Pool.Ping, feed.Handler(st, log))
+		if err != nil {
+			log.Error("metrics + change-feed API", "addr", *metricsAddr, "err", err)
+			os.Exit(1)
+		}
 		defer metricsSrv.Close()
 		log.Info("metrics + change-feed API listening", "addr", *metricsAddr,
 			"feed_images", st.FeedImageCollections())
@@ -264,6 +296,23 @@ func parseRetention(v string) (time.Duration, error) {
 		return 0, fmt.Errorf("%s is shorter than the minimum, %s", d, store.MinChangeRetention)
 	}
 	return d, nil
+}
+
+func envFloat(key string, def float64) float64 {
+	if v, err := strconv.ParseFloat(os.Getenv(key), 64); err == nil {
+		return v
+	}
+	return def
+}
+
+// localAddr is how this process reaches a listener of its own.
+func localAddr(addr string) string {
+	if host, port, err := net.SplitHostPort(addr); err == nil {
+		if ip := net.ParseIP(host); host == "" || (ip != nil && ip.IsUnspecified()) {
+			return net.JoinHostPort("127.0.0.1", port)
+		}
+	}
+	return addr
 }
 
 func envOr(key, def string) string {
@@ -317,7 +366,7 @@ func isLoopbackHost(host string) bool {
 // serveClient starts the authenticated client endpoint on its own listener.
 // It shares the store and change hub with the trusted endpoint but is a
 // separate gRPC server, so nothing reachable on it bypasses the rules.
-func serveClient(ctx context.Context, log *slog.Logger, trusted *rpc.Server, addr, rulesFile, project, cert, key string, unsigned, absentFields bool) (func(), error) {
+func serveClient(ctx context.Context, log *slog.Logger, trusted *rpc.Server, addr, rulesFile, project, cert, key string, unsigned, absentFields, behindProxy bool, limiter *limit.Limiter) (func(), error) {
 	if rulesFile == "" || project == "" {
 		return nil, fmt.Errorf("-client-listen needs -rules and -project")
 	}
@@ -325,9 +374,9 @@ func serveClient(ctx context.Context, log *slog.Logger, trusted *rpc.Server, add
 	if unsigned && !loopback {
 		return nil, fmt.Errorf("-accept-unsigned-test-tokens on non-loopback %s would let anyone act as any user", addr)
 	}
-	if !loopback && (cert == "" || key == "") {
+	if !loopback && !behindProxy && (cert == "" || key == "") {
 		// ID tokens are bearer credentials: in clear text they are stolen.
-		return nil, fmt.Errorf("client endpoint %s is off-host: give -client-tls-cert/-client-tls-key or terminate TLS in front of a loopback bind", addr)
+		return nil, fmt.Errorf("client endpoint %s is off-host: give -client-tls-cert/-client-tls-key or terminate TLS in front of a loopback bind (-client-behind-proxy inside a private network)", addr)
 	}
 	rs, mtime, err := loadRules(rulesFile)
 	if err != nil {
@@ -342,7 +391,8 @@ func serveClient(ctx context.Context, log *slog.Logger, trusted *rpc.Server, add
 	client.SetListAbsentFields(absentFields)
 
 	// Mobile clients hold streams open for hours behind NATs.
-	sopts := append(rpc.ServerOptions(log),
+	sopts := append(rpc.ServerOptions(log), rpc.LimitCallers(limiter)...)
+	sopts = append(sopts,
 		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{MinTime: 10 * time.Second, PermitWithoutStream: true}))
 	if cert != "" {
 		creds, err := credentials.NewServerTLSFromFile(cert, key)
@@ -411,8 +461,8 @@ func loadRules(path string) (*rules.Ruleset, time.Time, error) {
 // serveWeb runs the browser transports. They hold no authority of their own:
 // every request becomes a gRPC call on the client endpoint carrying the
 // caller's ID token, so rules and authentication are exactly the SDKs'.
-func serveWeb(log *slog.Logger, addr, clientAddr string, clientTLS bool, origins string) (func(), error) {
-	if err := requireLoopback(addr); err != nil {
+func serveWeb(log *slog.Logger, addr, clientAddr string, clientTLS bool, origins string, behindProxy bool, limiter *limit.Limiter) (func(), error) {
+	if err := requireLoopback(addr); err != nil && !behindProxy {
 		return nil, fmt.Errorf("-client-web-listen speaks plain HTTP; keep it on loopback behind a TLS proxy: %w", err)
 	}
 	if clientTLS {
@@ -427,14 +477,14 @@ func serveWeb(log *slog.Logger, addr, clientAddr string, clientTLS bool, origins
 	if len(list) == 0 {
 		return nil, fmt.Errorf("-client-web-origins is empty: no browser could call it")
 	}
-	conn, err := grpc.NewClient(clientAddr, grpc.WithTransportCredentials(insecure.NewCredentials()),
+	conn, err := grpc.NewClient(localAddr(clientAddr), grpc.WithTransportCredentials(insecure.NewCredentials()),
 		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(math.MaxInt32)))
 	if err != nil {
 		return nil, err
 	}
 	srv := &http.Server{
 		Addr:              addr,
-		Handler:           web.Handler(firestorepb.NewFirestoreClient(conn), web.Options{Origins: list, Log: log}),
+		Handler:           web.Handler(firestorepb.NewFirestoreClient(conn), web.Options{Origins: list, Log: log, Limiter: limiter}),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	lis, err := net.Listen("tcp", addr)

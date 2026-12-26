@@ -4,6 +4,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"sort"
@@ -135,6 +136,12 @@ func runIndexApply(args []string) {
 	}
 	fmt.Printf("\n%d definition(s) selected from %d in %s\n",
 		len(selected)+len(vectors), len(defs)+len(vectorDefs), *file)
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		fatal("%v", err)
+	}
+	if ttls, err := index.ParseTTL(f); err == nil && len(ttls) > 0 {
+		fmt.Printf("%d TTL policies in the file are not indexes: run kor ttl apply -file %s\n", len(ttls), *file)
+	}
 	if *dry {
 		return
 	}

@@ -152,6 +152,9 @@ func runExport(args []string) {
 	if err := flush(); err != nil {
 		log.Fatalf("final flush: %v", err)
 	}
+	if *stateFile != "" && !*dryRun {
+		_ = os.Remove(*stateFile) // left behind, the next run would start from the end
+	}
 	log.Printf("DONE (%s): exported %d docs to %s/%s in %s (kor scanned %d)",
 		mode, exported, cf.project, cf.collection, time.Since(start).Round(time.Second), total)
 }
