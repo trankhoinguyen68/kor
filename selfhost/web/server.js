@@ -113,6 +113,13 @@ function createServer(sites, { api = 'http://api:8080' } = {}) {
     // cũ hơn lên lại sẽ bị trả lời "không đổi".
     if (req.headers['if-none-match']) delete req.headers['if-modified-since'];
     req.res = res; // cho withCaching
+    // File không có thì đừng để trình duyệt nhớ: ngay sau khi đưa bản mới lên,
+    // "không có" là chuyện tạm thời, mà /assets thường được khai nhớ cả năm.
+    const writeHead = res.writeHead.bind(res);
+    res.writeHead = (code, ...rest) => {
+      if (code === 404) res.setHeader('Cache-Control', 'no-store');
+      return writeHead(code, ...rest);
+    };
     return s.handle(req, res, (e) => {
       if (e) console.error(e);
       fail(e ? 502 : 404, e ? 'Lỗi server' : 'Not found');

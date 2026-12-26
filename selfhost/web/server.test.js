@@ -71,7 +71,7 @@ test('phục vụ như Firebase Hosting', async (t) => {
   r = await get('/assets/a.js', { 'accept-encoding': 'gzip' });
   assert.deepStrictEqual([r.headers['cache-control'], r.headers['content-encoding']], ['max-age=9', 'gzip']);
   r = await get('/assets/thieu.js');
-  assert.deepStrictEqual([r.status, r.body], [404, 'lạc đường']);
+  assert.deepStrictEqual([r.status, r.body, r.headers['cache-control']], [404, 'lạc đường', 'no-store']);
   for (const p of ['/.env', '/../.env', '/%2e%2e/.env', '/%2eenv', '/..%2f.env', '/assets/../../.env']) {
     r = await get(p);
     assert.ok(r.status >= 400 && !r.body.includes('bí mật'), `${p}: ${r.status} ${r.body}`);

@@ -192,8 +192,8 @@ FUNCTIONS_DIR=../du-an/functions
 ```
 
 Thư mục cần có `package.json` (trường `main`, kèm `firebase-functions` và `firebase-admin`).
-TypeScript được build bằng `npm run build` (bước `prebuild` hỏng vì cần file ngoài thư mục functions thì được bỏ
-qua, có in cảnh báo). Code không phải sửa.
+TypeScript được build bằng `npm run build` (thư mục functions được build một mình:
+bước `prebuild` cần file ở ngoài thì bị bỏ qua, có in dòng cảnh báo `!!!`). Code không phải sửa.
 
 - **Biến môi trường và secret** (`defineString`, `defineSecret`): ghi vào `<FUNCTIONS_DIR>/.env`.
   Chỉ file `.env` được đọc, không đọc `.env.<project>` hay `.secret.local`.
