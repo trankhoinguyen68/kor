@@ -76,7 +76,14 @@ cmp "$W/setup.env" "$W/setup.old"
 check() { CHECK_CURL=-k selfhost/check.sh -p korsmoke --env-file "$W/env" -f docker-compose.yml -f docker-compose.web.yml -f docker-compose.site.yml -f docker-compose.app2.yml --profile functions; }
 
 step "build và chạy"
-dc up -d --build
+# Máy CI đôi khi có thứ khác giữ cổng 443 một lúc: ghi lại là ai, đợi rồi thử thêm đúng một lần.
+if ! dc up -d --build 2>&1 | tee "$W/up.log"; then
+  grep -q 'address already in use' "$W/up.log" || exit 1
+  echo "cổng đang bị giữ:"
+  sudo -n ss -tanp '( sport = :80 or sport = :443 )' || true
+  sleep 20
+  dc up -d
+fi
 for i in $(seq 1 60); do admin http://127.0.0.1:8081/api/collections >/dev/null 2>&1 && break; sleep 2; done
 for i in $(seq 1 30); do dc logs triggers | grep -q 'kor-functions started' && break; sleep 2; done
 sleep 5   # chờ triggers đăng ký collection xong
