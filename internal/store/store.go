@@ -313,8 +313,6 @@ func stateDoc(st *writes.DocState) *Doc {
 // order, verify recorded read versions and query results (ABORTED on drift),
 // apply writes, persist.
 func (s *Store) applyCommit(ctx context.Context, ws []*pb.Write, extraLocks []string, verify map[string]time.Time, queries []queryRead, guard Guard) ([]*pb.WriteResult, time.Time, error) {
-	commitTime := time.Now().UTC().Truncate(time.Microsecond)
-
 	// Collect and lock target documents in canonical order (deadlock safety).
 	targets := make([]string, 0, len(ws))
 	paths := map[string]DocPath{}
@@ -358,17 +356,24 @@ func (s *Store) applyCommit(ctx context.Context, ws []*pb.Write, extraLocks []st
 	for _, r := range queries {
 		locks.add(r.q.CollectionID, true)
 	}
-	if err := locks.acquire(ctx, tx); err != nil {
+	var defIDs []int64
+	if err := locks.acquire(ctx, tx, queryIndexIDs(&defIDs)); err != nil {
+		return nil, time.Time{}, err
+	}
+	indexes, err := s.currentIndexes(ctx, tx, defIDs)
+	if err != nil {
 		return nil, time.Time{}, err
 	}
 
 	// Row locks (FOR UPDATE) cannot cover documents that do not exist yet, so
 	// concurrent creates of the same name would race past version checks and
-	// preconditions. Transaction-scoped advisory locks on the (sorted) name
-	// set serialize commits touching the same documents, present or not.
+	// preconditions. Transaction-scoped advisory locks on the names serialize
+	// commits touching the same documents, present or not. They are taken in the
+	// order of the keys, not the names: two names can share a key.
 	if len(lockSet) > 0 {
 		if _, err := tx.Exec(ctx,
-			`SELECT pg_advisory_xact_lock(hashtext(n)) FROM unnest($1::text[]) AS n`, lockSet); err != nil {
+			`SELECT pg_advisory_xact_lock(k) FROM (
+				SELECT DISTINCT hashtext(n) AS k FROM unnest($1::text[]) AS n ORDER BY k) AS keys`, lockSet); err != nil {
 			return nil, time.Time{}, fmt.Errorf("store: advisory locks: %w", err)
 		}
 	}
@@ -382,6 +387,16 @@ func (s *Store) applyCommit(ctx context.Context, ws []*pb.Write, extraLocks []st
 	existing, err := scanDocs(rows)
 	if err != nil {
 		return nil, time.Time{}, err
+	}
+
+	// Taken with the locks held, and always later than what it replaces, even if
+	// the clock went back: SDKs drop a snapshot older than the one they have, and
+	// a transaction recognises a changed document by its update time.
+	commitTime := time.Now().UTC().Truncate(time.Microsecond)
+	for _, name := range targets {
+		if doc, ok := existing[name]; ok && !commitTime.After(doc.UpdateTime) {
+			commitTime = doc.UpdateTime.Add(time.Microsecond)
+		}
 	}
 
 	// Optimistic-transaction validation: every read version must be unchanged
@@ -526,7 +541,7 @@ func (s *Store) applyCommit(ctx context.Context, ws []*pb.Write, extraLocks []st
 			if err := writeVectors(ctx, tx, name, p.CollectionID, vecs, stored); err != nil {
 				return nil, time.Time{}, err
 			}
-			if err := s.refreshIndexEntries(ctx, tx, name, p.CollectionID, st.Fields, false); err != nil {
+			if err := refreshIndexEntries(ctx, tx, indexes[p.CollectionID], name, st.Fields, false); err != nil {
 				return nil, time.Time{}, err
 			}
 			if err := appendChange(ctx, tx, name, p.CollectionID, "write", imagesFor(name, st)); err != nil {
@@ -536,7 +551,7 @@ func (s *Store) applyCommit(ctx context.Context, ws []*pb.Write, extraLocks []st
 			if _, err := tx.Exec(ctx, `DELETE FROM documents WHERE name = $1`, name); err != nil {
 				return nil, time.Time{}, fmt.Errorf("store: delete %s: %w", name, err)
 			}
-			if err := s.refreshIndexEntries(ctx, tx, name, paths[name].CollectionID, nil, true); err != nil {
+			if err := refreshIndexEntries(ctx, tx, indexes[paths[name].CollectionID], name, nil, true); err != nil {
 				return nil, time.Time{}, err
 			}
 			if err := appendChange(ctx, tx, name, paths[name].CollectionID, "delete", imagesFor(name, st)); err != nil {

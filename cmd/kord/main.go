@@ -11,6 +11,7 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -201,10 +202,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	g := grpc.NewServer(
-		grpc.UnaryInterceptor(rpc.UnaryLogging(log)),
-		grpc.StreamInterceptor(rpc.StreamLogging(log)),
-	)
+	g := grpc.NewServer(rpc.ServerOptions(log)...)
 	trusted := rpc.New(st)
 	trusted.Register(g)
 
@@ -343,12 +341,9 @@ func serveClient(ctx context.Context, log *slog.Logger, trusted *rpc.Server, add
 	client := rpc.NewClient(trusted, rs, auth.New(project, nil, opts...), project, log)
 	client.SetListAbsentFields(absentFields)
 
-	sopts := []grpc.ServerOption{
-		grpc.UnaryInterceptor(rpc.UnaryLogging(log)),
-		grpc.StreamInterceptor(rpc.StreamLogging(log)),
-		// Mobile clients hold streams open for hours behind NATs.
-		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{MinTime: 10 * time.Second, PermitWithoutStream: true}),
-	}
+	// Mobile clients hold streams open for hours behind NATs.
+	sopts := append(rpc.ServerOptions(log),
+		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{MinTime: 10 * time.Second, PermitWithoutStream: true}))
 	if cert != "" {
 		creds, err := credentials.NewServerTLSFromFile(cert, key)
 		if err != nil {
@@ -432,7 +427,8 @@ func serveWeb(log *slog.Logger, addr, clientAddr string, clientTLS bool, origins
 	if len(list) == 0 {
 		return nil, fmt.Errorf("-client-web-origins is empty: no browser could call it")
 	}
-	conn, err := grpc.NewClient(clientAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	conn, err := grpc.NewClient(clientAddr, grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(math.MaxInt32)))
 	if err != nil {
 		return nil, err
 	}

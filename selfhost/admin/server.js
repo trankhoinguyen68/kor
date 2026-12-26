@@ -42,7 +42,7 @@ async function readBody(req) {
   let size = 0;
   for await (const c of req) {
     size += c.length;
-    if (size > 4 * 1024 * 1024) throw new HttpError(413, 'Dữ liệu quá lớn');
+    if (size > 16 * 1024 * 1024) throw new HttpError(413, 'Dữ liệu quá lớn');
     chunks.push(c);
   }
   try {

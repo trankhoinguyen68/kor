@@ -72,8 +72,15 @@ separately from registration, and only a completed backfill sets it:
 kor index backfill -pg-dsn "$KORD_PG_DSN"      # every pending index
 ```
 
-The backfill clears the index first and marks it ready last, so an interrupted
-run leaves it pending rather than partially complete.
+The backfill marks the index ready last, so an interrupted run leaves it pending
+rather than partially complete. It is safe on a live server: it works through the
+collection in batches of 500 documents, holding back writes to that collection
+only while a batch runs, and commits maintain a new index from the moment it is
+registered.
+
+Postgres limits an index row to about 2.7 kB. A document whose indexed values
+(plus its name) are longer is stored as usual, but while there is one the index
+is not used and its queries read the collection instead. `kor index list` says so.
 
 kord re-reads `index_defs` every 30 seconds, so this takes effect on a running
 server — and a backfill finishing elsewhere is picked up on its own, rather than

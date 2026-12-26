@@ -153,8 +153,9 @@ func (l collectionLocks) add(collectionID string, exclusive bool) {
 }
 
 // acquire takes the locks in key order, which every commit does, so they cannot
-// deadlock among themselves.
-func (l collectionLocks) acquire(ctx context.Context, tx pgx.Tx) error {
+// deadlock among themselves. then adds statements to run once they are held, in
+// the same round trip.
+func (l collectionLocks) acquire(ctx context.Context, tx pgx.Tx, then ...func(*pgx.Batch)) error {
 	if len(l) == 0 {
 		return nil
 	}
@@ -170,6 +171,9 @@ func (l collectionLocks) acquire(ctx context.Context, tx pgx.Tx) error {
 			lock = "pg_advisory_xact_lock"
 		}
 		batch.Queue("SELECT "+lock+"($1::int4, $2::int4)", collectionLockClass, k)
+	}
+	for _, queue := range then {
+		queue(batch)
 	}
 	if err := tx.SendBatch(ctx, batch).Close(); err != nil {
 		return fmt.Errorf("store: collection locks: %w", err)

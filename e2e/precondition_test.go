@@ -101,12 +101,12 @@ service cloud.firestore { match /databases/{d}/documents {
 	}
 }
 
-// A document over 1 MiB fails the whole commit, as on Firestore.
+// A document may pass Firestore's 1 MiB; one over 2 MiB fails the whole commit.
 func TestOversizedDocumentRollsBack(t *testing.T) {
 	ctx := context.Background()
 	startKord(t)
 	client := newClient(t)
-	if _, err := client.Doc("big/full").Set(ctx, map[string]any{"p": strings.Repeat("x", 1_048_400)}); err != nil {
+	if _, err := client.Doc("big/full").Set(ctx, map[string]any{"p": strings.Repeat("x", 2_096_900)}); err != nil {
 		t.Fatal(err)
 	}
 	_, err := client.Batch().

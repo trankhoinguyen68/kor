@@ -17,6 +17,7 @@ package web
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -132,6 +133,19 @@ func outgoing(ctx context.Context, authorization string) context.Context {
 	return metadata.AppendToOutgoingContext(ctx, "authorization", authorization)
 }
 
+// maxBody fits a commit of rpc.MaxMessageSize as JSON. WebChannel also
+// URL-encodes it, which triples text that is not ASCII.
+const maxBody = 48 << 20
+
+func readBody(w http.ResponseWriter, r *http.Request) ([]byte, error) {
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
+	var tooLarge *http.MaxBytesError
+	if errors.As(err, &tooLarge) {
+		return nil, fmt.Errorf("request is larger than %d bytes", tooLarge.Limit)
+	}
+	return body, err
+}
+
 // --- REST --------------------------------------------------------------------
 
 var unmarshal = protojson.UnmarshalOptions{DiscardUnknown: true}
@@ -173,7 +187,7 @@ func (g *gateway) rest(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, 16<<20))
+	body, err := readBody(w, r)
 	if err != nil {
 		writeError(w, status.Error(codes.InvalidArgument, err.Error()))
 		return

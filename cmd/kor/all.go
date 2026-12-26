@@ -159,7 +159,7 @@ func runImportAll(args []string) {
 		}
 	}
 
-	// A commit stays well under gRPC's 4 MB message limit.
+	// A commit stays well under the message limits of old and new kords.
 	const batchDocs, batchBytes = 200, 2 << 20
 	var writes []*pb.Write
 	size, copied, start := 0, 0, time.Now()

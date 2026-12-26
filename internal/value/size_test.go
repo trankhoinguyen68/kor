@@ -13,8 +13,9 @@ func str(n int) *pb.Value {
 	return &pb.Value{ValueType: &pb.Value_StringValue{StringValue: strings.Repeat("x", n)}}
 }
 
-// The boundaries were measured on the Firestore emulator (v1.23.0): with a
-// 900,000 byte string in "o", the longest string "p" it takes.
+// The boundaries were measured on the Firestore emulator (v1.23.0), whose limit
+// is 1 MiB: with a 900,000 byte string in "o", the longest string "p" it takes.
+// Kor counts the same way, so what it allows on top goes into "o".
 func TestDocumentSizeBoundary(t *testing.T) {
 	const db = "projects/p/databases/(default)/documents/"
 	arr := func(vs ...*pb.Value) *pb.Value {
@@ -50,7 +51,7 @@ func TestDocumentSizeBoundary(t *testing.T) {
 			"__type__": {ValueType: &pb.Value_StringValue{StringValue: "__vector__"}},
 			"value":    arr(dbl, dbl, dbl)}), 148492},
 	} {
-		fields := map[string]*pb.Value{"o": str(900_000), "p": str(c.max)}
+		fields := map[string]*pb.Value{"o": str(900_000 + MaxDocumentSize - 1<<20), "p": str(c.max)}
 		if c.extra != nil {
 			fields["i"] = c.extra
 		}
@@ -75,9 +76,9 @@ func TestPropertyLimits(t *testing.T) {
 		fields   map[string]*pb.Value
 		ok       bool
 	}{
-		{"longest string", "z", map[string]*pb.Value{"p": str(1_048_487)}, true},
-		{"longer string", "z", map[string]*pb.Value{"p": str(1_048_488)}, false},
-		{"longer nested string", "z", map[string]*pb.Value{"m": nested(str(1_048_488))}, false},
+		{"longest string", "z", map[string]*pb.Value{"p": str(2_097_063)}, true},
+		{"longer string", "z", map[string]*pb.Value{"p": str(2_097_064)}, false},
+		{"longer nested string", "z", map[string]*pb.Value{"m": nested(str(2_097_064))}, false},
 		{"longest field name", "z", map[string]*pb.Value{strings.Repeat("f", 1500): one}, true},
 		{"longer field name", "z", map[string]*pb.Value{strings.Repeat("f", 1501): one}, false},
 		{"longest id", strings.Repeat("d", 1500), nil, true},

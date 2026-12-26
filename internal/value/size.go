@@ -7,16 +7,20 @@ import (
 	pb "cloud.google.com/go/firestore/apiv1/firestorepb"
 )
 
-// Firestore's documented limits on a document, in bytes. Applications rely on
-// them: a write that goes over fails, and takes its whole commit with it.
+// Limits on a document, in bytes, counted the way Firestore counts them. A write
+// that goes over fails, and takes its whole commit with it.
+//
+// The document limit is twice Firestore's 1 MiB, on purpose: a document that has
+// grown a little past Firestore's limit keeps working here. It cannot be copied
+// back to Firestore.
 const (
-	MaxDocumentSize  = 1 << 20   // the document, counted by DocumentSize
-	maxPropertySize  = 1_048_487 // one string or bytes value
+	MaxDocumentSize  = 2 << 20
+	maxPropertySize  = MaxDocumentSize - 89 // one string or bytes value; Firestore keeps the same 89 bytes
 	maxFieldNameSize = 1500
 	maxSegmentSize   = 1500 // one collection or document id
 )
 
-// CheckLimits reports whether Firestore would store a document. name is its
+// CheckLimits reports whether a document is small enough to store. name is its
 // full resource name.
 func CheckLimits(name string, fields map[string]*pb.Value) error {
 	for seg := range strings.SplitSeq(relativeName(name), "/") {

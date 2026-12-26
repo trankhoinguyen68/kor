@@ -52,7 +52,9 @@ func (s *Store) runQuery(ctx context.Context, db querier, q *query.Query, yield 
 	// where both apply the index is strictly better.
 	if defs := s.indexes.forCollection(q.CollectionID); len(defs) > 0 {
 		if plan, ok := index.For(q, defs, s.indexes.readySet()); ok {
-			return s.runIndexed(ctx, db, q, plan, yield)
+			if used, err := s.runIndexed(ctx, db, q, plan, yield); used || err != nil {
+				return err
+			}
 		}
 	}
 	if dir, nameOnly := q.NameOnlyOrder(); nameOnly {
@@ -401,7 +403,13 @@ func scanDoc(rows interface {
 // error rather than silently skipped: dropping the document would turn a
 // planner bug into a quietly short result set, which is the failure mode this
 // whole design exists to avoid.
-func (s *Store) runIndexed(ctx context.Context, db querier, q *query.Query, plan *index.Plan, yield func(*Doc) error) error {
+//
+// used is false, and nothing was yielded, when the index cannot answer after all.
+func (s *Store) runIndexed(ctx context.Context, db querier, q *query.Query, plan *index.Plan, yield func(*Doc) error) (used bool, err error) {
+	names, docs, used, err := s.fetchIndexed(ctx, db, q, plan)
+	if err != nil || !used {
+		return false, err
+	}
 	s.indexedQueries.Add(1)
 	queryPath.WithLabelValues("indexed").Inc()
 	if len(plan.Ranges) > 1 {
@@ -413,31 +421,27 @@ func (s *Store) runIndexed(ctx context.Context, db querier, q *query.Query, plan
 		queryPath.WithLabelValues("contains").Inc()
 	}
 
-	names, docs, err := s.fetchIndexed(ctx, db, q, plan)
-	if err != nil {
-		return err
-	}
 	for _, n := range names {
 		doc, ok := docs[n]
 		if !ok {
 			// An entry without its document means maintenance and the document
 			// write diverged, which the shared transaction is supposed to make
 			// impossible.
-			return fmt.Errorf("store: index %s references missing document %s",
+			return true, fmt.Errorf("store: index %s references missing document %s",
 				index.EncodeID(plan.Def.ID()), n)
 		}
 		if !q.Matches(doc.Name, doc.Fields) {
-			return fmt.Errorf("store: index %s returned %s which does not match the query — planner chose an index that does not serve it",
+			return true, fmt.Errorf("store: index %s returned %s which does not match the query — planner chose an index that does not serve it",
 				index.EncodeID(plan.Def.ID()), n)
 		}
 		if err := yield(doc); err != nil {
 			if err == ErrStop {
-				return nil
+				return true, nil
 			}
-			return err
+			return true, err
 		}
 	}
-	return nil
+	return true, nil
 }
 
 // fetchIndexed reads the page's names from the index and then its documents.
@@ -445,24 +449,24 @@ func (s *Store) runIndexed(ctx context.Context, db querier, q *query.Query, plan
 // read snapshot: without it a write landing between them leaves an entry whose
 // document is gone, or no longer matches, and the query fails. A commit passing
 // its own transaction is already protected by the collection lock.
-func (s *Store) fetchIndexed(ctx context.Context, db querier, q *query.Query, plan *index.Plan) ([]string, map[string]*Doc, error) {
+func (s *Store) fetchIndexed(ctx context.Context, db querier, q *query.Query, plan *index.Plan) (names []string, docs map[string]*Doc, used bool, err error) {
 	if pool, ok := db.(*pgxpool.Pool); ok {
 		tx, err := pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
 		if err != nil {
-			return nil, nil, fmt.Errorf("store: index snapshot: %w", err)
+			return nil, nil, false, fmt.Errorf("store: index snapshot: %w", err)
 		}
 		defer func() { _ = tx.Rollback(ctx) }()
 		db = tx
 	}
-	names, err := s.scanIndex(ctx, db, q, plan)
+	if used, err = indexUsable(ctx, db, plan.Def.ID()); err != nil || !used {
+		return nil, nil, false, err
+	}
+	names, err = s.scanIndex(ctx, db, q, plan)
 	if err != nil || len(names) == 0 {
-		return nil, nil, err
+		return nil, nil, err == nil, err
 	}
-	docs, err := getDocuments(ctx, db, names)
-	if err != nil {
-		return nil, nil, err
-	}
-	return names, docs, nil
+	docs, err = getDocuments(ctx, db, names)
+	return names, docs, err == nil, err
 }
 
 // scanIndex returns the document names for a plan, already in query order and

@@ -237,8 +237,8 @@ func parseHeaders(s string) map[string]string {
 // messages extracts req<N>___data__ payloads from a forward-channel body,
 // with the offset of the first one. The opening request also carries the
 // SDK's headers (Authorization among them) as a "headers" field.
-func messages(r *http.Request) (int, [][]byte, url.Values, error) {
-	body, err := io.ReadAll(io.LimitReader(r.Body, 16<<20))
+func messages(w http.ResponseWriter, r *http.Request) (int, [][]byte, url.Values, error) {
+	body, err := readBody(w, r)
 	if err != nil {
 		return 0, nil, nil, err
 	}
@@ -286,7 +286,7 @@ func writeChunk(w io.Writer, body []byte) error {
 }
 
 func (g *gateway) open(w http.ResponseWriter, r *http.Request, q url.Values, method string) {
-	ofs, msgs, form, err := messages(r)
+	ofs, msgs, form, err := messages(w, r)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
@@ -324,7 +324,7 @@ func (g *gateway) forward(w http.ResponseWriter, r *http.Request, q url.Values, 
 	if aid, err := strconv.Atoi(q.Get("AID")); err == nil {
 		s.ack(aid)
 	}
-	ofs, msgs, _, err := messages(r)
+	ofs, msgs, _, err := messages(w, r)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return

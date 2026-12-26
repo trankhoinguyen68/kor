@@ -117,6 +117,11 @@ func (s *Store) Changes(ctx context.Context, after Cursor, collectionID string, 
 	return s.ReadFeed(ctx, after, colls, false, limit)
 }
 
+// maxFeedImages is how many bytes of images one ReadFeed page may hold before
+// the event that passes it. As JSON they take several times that, and Node cannot
+// parse a response over 512 MB.
+const maxFeedImages = 16 << 20
+
 // ReadFeed returns events after the cursor, in commit order, up to limit.
 //
 // Only rows below the low-water mark are returned — see the 0004 migration
@@ -126,7 +131,8 @@ func (s *Store) Changes(ctx context.Context, after Cursor, collectionID string, 
 // recoverable and a lost one is not.
 //
 // collections filters when non-empty; images also decodes the before/after
-// documents of rows that captured them.
+// documents of rows that captured them, and ends the page early once they pass
+// maxFeedImages. A page is empty only when there is nothing to read.
 func (s *Store) ReadFeed(ctx context.Context, after Cursor, collections []string, images bool, limit int) ([]Change, error) {
 	if limit <= 0 {
 		limit = 500
@@ -141,12 +147,20 @@ func (s *Store) ReadFeed(ctx context.Context, after Cursor, collections []string
 		where += fmt.Sprintf(" AND collection_id = ANY($%d)", len(args))
 	}
 	cols := `seq, xid::text, doc_name, collection_id, kind, at, has_images`
+	source, size := `changelog`, ``
 	if images {
 		cols += `, before, after`
+		// octet_length does not load the images. An event counts the ones before
+		// it, so the first always fits.
+		args = append(args, maxFeedImages)
+		source = `(SELECT *, coalesce(sum(coalesce(octet_length(before), 0) + coalesce(octet_length(after), 0))
+			OVER (ORDER BY xid, seq ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING), 0) AS preceding
+			FROM (SELECT * FROM changelog ` + where + ` ORDER BY changelog.xid, seq LIMIT $3) AS page) AS changelog`
+		where, size = ``, fmt.Sprintf(`WHERE preceding < $%d`, len(args))
 	}
 	// ORDER BY changelog.xid: a bare xid is the text column selected above, and
 	// as text "999" sorts after "1000".
-	rows, err := s.Pool.Query(ctx, `SELECT `+cols+` FROM changelog `+where+`
+	rows, err := s.Pool.Query(ctx, `SELECT `+cols+` FROM `+source+` `+where+size+`
 		ORDER BY changelog.xid, seq LIMIT $3`, args...)
 	if err != nil {
 		return nil, fmt.Errorf("store: read changelog: %w", err)

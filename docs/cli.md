@@ -51,8 +51,10 @@ it — resuming from the attempt would silently restart the scan.
 **Batches are capped by bytes as well as count.** Collections differ by two
 orders of magnitude in document size; a fixed 100-document batch that is
 comfortable for a text cache becomes a 20 MB commit on a mirror with large
-documents, which exceeds gRPC's 4 MB default and surfaces as a deadline rather
-than a size error.
+documents, more than kord takes in one request (20 MiB; Firestore takes 10).
+
+Kor stores documents up to 2 MiB, Firestore up to 1 MiB. `kor export` fails on a
+document over 1 MiB: shorten or split it first.
 
 `-ids` exists for the gap a long import leaves behind. Feed it the ids `verify`
 reported as `missing` or `MISMATCH` and it reconciles just those, in seconds.

@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"cloud.google.com/go/firestore"
+
+	"github.com/omelas-tech/kor/internal/value"
 )
 
 // runExport copies a collection Kor → Firestore: the reverse of `kor import`,
@@ -130,7 +132,7 @@ func runExport(args []string) {
 		data := snap.Data()
 		batch.Set(dst.Collection(cf.collection).Doc(snap.Ref.ID), data)
 		inBatch++
-		batchedBytes += estimateSize(data)
+		batchedBytes += value.EstimateSize(data)
 		exported++
 		lastInBatch = snap.Ref.ID
 		if inBatch >= batchSize || batchedBytes >= batchBytes {
@@ -176,23 +178,33 @@ func exportIDs(ctx context.Context, cf copyFlags, src, dst *firestore.Client, id
 			log.Fatalf("kor GetAll: %v", err)
 		}
 		batch := dst.Batch()
-		n := 0
+		n, batched := 0, 0
+		flush := func() {
+			if n > 0 && !dryRun {
+				lim.wait(n)
+				if _, err := batch.Commit(ctx); err != nil {
+					log.Fatalf("firestore commit: %v", err)
+				}
+			}
+			copied += n
+			batch = dst.Batch()
+			n, batched = 0, 0
+		}
 		for _, s := range snaps {
 			if !s.Exists() {
 				missing++
 				log.Printf("MISSING in kor: %s", s.Ref.ID)
 				continue
 			}
-			batch.Set(dst.Collection(cf.collection).Doc(s.Ref.ID), s.Data())
+			data := s.Data()
+			batch.Set(dst.Collection(cf.collection).Doc(s.Ref.ID), data)
 			n++
-		}
-		if n > 0 && !dryRun {
-			lim.wait(n)
-			if _, err := batch.Commit(ctx); err != nil {
-				log.Fatalf("firestore commit: %v", err)
+			// Firestore takes at most 10 MiB per commit.
+			if batched += value.EstimateSize(data); batched >= 2<<20 {
+				flush()
 			}
 		}
-		copied += n
+		flush()
 	}
 	mode := "LIVE"
 	if dryRun {

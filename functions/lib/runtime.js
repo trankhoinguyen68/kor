@@ -105,8 +105,9 @@ class Runtime {
         this.metrics.lagSeconds = Math.max(0, (Date.now() - Date.parse(last.at)) / 1000);
       } else {
         this.metrics.lagSeconds = 0;
+        // Only here: a page of large documents is short and still not the last.
+        await this.sleep(this.o.pollMs);
       }
-      if (page.changes.length < this.o.pageSize) await this.sleep(this.o.pollMs);
     }
   }
 
@@ -240,11 +241,12 @@ class Runtime {
           let json = {};
           try {
             json = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-          } catch {
-            // fall through with an empty object; the status decides
+          } catch (e) {
+            if (res.statusCode < 400) return reject(new Error(`${method} ${p}: bad response: ${e.message}`));
           }
           if (res.statusCode >= 400) reject(new Error(`${method} ${p}: HTTP ${res.statusCode} ${json.error || ''}`));
           else resolve(json);
+          return undefined;
         });
         res.on('error', reject);
       });

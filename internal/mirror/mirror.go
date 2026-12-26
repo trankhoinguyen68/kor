@@ -44,6 +44,8 @@ import (
 
 	"cloud.google.com/go/firestore"
 	"google.golang.org/genproto/googleapis/type/latlng"
+
+	"github.com/omelas-tech/kor/internal/value"
 )
 
 // Config describes one mirror.
@@ -390,9 +392,15 @@ type write struct {
 // commit applies writes in batches, fingerprinting each before it is sent so
 // the echo can never arrive first.
 func (m *Mirror) commit(ctx context.Context, c *firestore.Client, writes []write, counter *atomic.Int64) error {
-	const batchSize = 200
-	for start := 0; start < len(writes); start += batchSize {
-		chunk := writes[start:min(start+batchSize, len(writes))]
+	const batchSize, batchBytes = 200, 4 << 20 // Firestore takes at most 10 MiB per commit
+	for len(writes) > 0 {
+		n, bytes := 0, 0
+		for n < len(writes) && n < batchSize && bytes < batchBytes {
+			bytes += value.EstimateSize(writes[n].data)
+			n++
+		}
+		chunk := writes[:n]
+		writes = writes[n:]
 		if m.cfg.DryRun {
 			for _, w := range chunk {
 				m.cfg.Log.Info("mirror: dry-run write", "path", w.path, "delete", w.data == nil)

@@ -210,6 +210,9 @@ func runIndexList(args []string) {
 			status = "ready"
 		}
 		fmt.Printf("%-9s %12d  %s\n", status, r.Entries, r.Spec)
+		if r.TooLong > 0 {
+			fmt.Printf("%-9s %12s  ^ not used: %d document(s) with values too long to index\n", "", "", r.TooLong)
+		}
 	}
 	fmt.Println("\nPENDING means registered but not backfilled: it is maintained on write " +
 		"but never used to serve a read.")
