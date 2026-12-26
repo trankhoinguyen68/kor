@@ -268,12 +268,19 @@ function parseName(name) {
   return m ? { project: m[1], database: m[2], path: m[3] } : null;
 }
 
-/** The CloudEvent Eventarc would deliver, in its JSON encoding. */
+/**
+ * The CloudEvent Eventarc would deliver, in its JSON encoding.
+ *
+ * With one difference: when a side is missing (a create or a delete), source is
+ * the document's name, not the database's. Given JSON, firebase-functions 5 to
+ * 7.3 build the missing side's snapshot from source, and throw on the database's.
+ */
 function buildEvent(t, c, parsed, before, after) {
+  const database = `projects/${parsed.project}/databases/${parsed.database}`;
   const ev = {
     specversion: '1.0',
     id: `kor-${c.xid}-${c.seq}`,
-    source: `//firestore.googleapis.com/projects/${parsed.project}/databases/${parsed.database}`,
+    source: before && after ? `//firestore.googleapis.com/${database}` : `${database}/documents/${parsed.path}`,
     type: t.eventType,
     subject: `documents/${parsed.path}`,
     time: c.at,

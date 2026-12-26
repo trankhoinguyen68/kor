@@ -49,7 +49,9 @@ trigger would mean reading every write in the database.
    encoding, `data.value` / `data.oldValue` as REST `Document`s) and calls the
    exported function. `firebase-functions` itself decodes the event and builds
    the snapshots, so `event.data`, `event.params` and `Change` objects are the
-   real SDK types.
+   real SDK types. On a create or a delete, `event.source` is the document's
+   name rather than the database's: versions before 7.4 build the missing
+   snapshot from it.
 4. The kind is derived from the images: no before means `created`, no after
    means `deleted`, and both means `updated`. A `written` trigger receives all
    three.
@@ -187,6 +189,8 @@ Metrics on `--metrics`: `kor_functions_events_total`,
 cd functions && npm test                       # pattern, cron, discovery units
 FIREBASE_NODE_MODULES=/path/to/functions/node_modules functions/test/e2e/run.sh
 ```
+
+`firebase-functions` 5, 6 and 7 pass it; CI runs 6 and 7.
 
 The end-to-end suite builds kord, starts two of them on a throwaway Postgres
 (the second stands in for Google Firestore), runs a fixture codebase through

@@ -26,6 +26,14 @@ jobs:
   # firebase-admin driven through two kords (one standing in for Google).
   functions:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # The major before the latest too: most deployed codebases are on it,
+        # and it builds snapshots from an event differently.
+        sdk:
+          - firebase-functions@^6 firebase-admin@^12
+          - firebase-functions@^7 firebase-admin@^14
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -42,7 +50,7 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/fb" && cd "$RUNNER_TEMP/fb"
           npm init -y >/dev/null
-          npm install --no-audit --no-fund firebase-functions@^7 firebase-admin@^14
+          npm install --no-audit --no-fund ${{ matrix.sdk }}
       - run: functions/test/e2e/run.sh
         env:
           FIREBASE_NODE_MODULES: ${{ runner.temp }}/fb/node_modules
