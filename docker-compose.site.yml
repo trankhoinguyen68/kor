@@ -1,0 +1,32 @@
+# Phục vụ luôn trang web trên máy này, thay Firebase Hosting. Dùng chung với docker-compose.web.yml.
+# Đọc phần "hosting" trong firebase.json của dự án; rewrite tới function chạy sang service api.
+services:
+  web:
+    build: ./selfhost/web
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: 20m
+        max-file: "5"
+    environment:
+      WEB_DOMAINS: ${WEB_DOMAINS:?dat WEB_DOMAINS trong .env}
+      WEB_SITE: ${WEB_SITE:-}
+      WEB2_DOMAINS: ${WEB2_DOMAINS:-}
+      WEB2_SITE: ${WEB2_SITE:-}
+    volumes:
+      # Chỉ đúng hai thứ này của dự án, không phải cả thư mục (có .env).
+      - ${WEB_DIR:?dat WEB_DIR trong .env}/firebase.json:/site/firebase.json:ro
+      - ${WEB_DIR}/${WEB_PUBLIC:-dist}:/site/public:ro
+      # Web thứ hai; không khai WEB2_DOMAINS thì không dùng tới.
+      - ${WEB2_DIR:-${WEB_DIR}}/firebase.json:/site2/firebase.json:ro
+      - ${WEB2_DIR:-${WEB_DIR}}/${WEB2_PUBLIC:-dist}:/site2/public:ro
+    networks: [site]
+
+  caddy:
+    environment:
+      WEB_ALL_DOMAINS: ${WEB_DOMAINS}${WEB2_DOMAINS:+, }${WEB2_DOMAINS:-}
+    volumes:
+      - ./selfhost/sites:/etc/caddy/sites:ro
+    depends_on:
+      - web

@@ -24,6 +24,7 @@ import (
 
 	"cloud.google.com/go/firestore"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"google.golang.org/api/iterator"
 	"google.golang.org/api/option"
 	"google.golang.org/genproto/googleapis/type/latlng"
@@ -100,7 +101,7 @@ func runBench(args []string) {
 	}
 
 	ctx := context.Background()
-	conn, err := pgx.Connect(ctx, *dsn)
+	conn, err := pgConnect(ctx, *dsn)
 	if err != nil {
 		log.Fatalf("connect pg: %v", err)
 	}
@@ -592,7 +593,7 @@ func runStats(args []string) {
 		log.Fatal("stats: -pg-dsn required")
 	}
 	ctx := context.Background()
-	conn, err := pgx.Connect(ctx, *dsn)
+	conn, err := pgConnect(ctx, *dsn)
 	if err != nil {
 		log.Fatalf("connect: %v", err)
 	}
@@ -689,4 +690,14 @@ func equalFloats[T float32 | float64](a, b []T) bool {
 		}
 	}
 	return true
+}
+
+// pgConnect opens one connection with kord's DSN, whose pool_* settings only a
+// pool understands.
+func pgConnect(ctx context.Context, dsn string) (*pgx.Conn, error) {
+	cfg, err := pgxpool.ParseConfig(dsn)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.ConnectConfig(ctx, cfg.ConnConfig)
 }

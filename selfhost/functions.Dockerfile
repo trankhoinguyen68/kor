@@ -7,7 +7,9 @@ COPY --from=userfns . .
 # Cài lại trong container, rồi build nếu là TypeScript.
 RUN rm -rf node_modules .env .env.* .secret.local \
  && if [ -f package-lock.json ]; then npm ci; else npm install; fi \
- && npm run build --if-present \
+ && (npm run build --if-present || { \
+      echo '!!! npm run build hỏng. Thử lại, bỏ qua bước prebuild/postbuild (hay gặp khi nó cần file ngoài thư mục functions).'; \
+      npm run build --if-present --ignore-scripts; }) \
  && npm prune --omit=dev
 
 FROM node:22-alpine

@@ -151,8 +151,8 @@ On the roadmap (in build order):
 | 2 | ~~Change-log~~, ~~functions runtime (runs `firebase-functions` v2 code unchanged)~~, ~~cron scheduler~~ — shipped, see [docs/functions.md](docs/functions.md) |
 | 3 | ~~Realtime: `Listen`/`Write` streams for the native mobile SDKs~~ — shipped, see [docs/realtime.md](docs/realtime.md) |
 | 4 | ~~Security rules interpreter (`firestore.rules` verbatim) + Firebase Auth token verification~~ — shipped, see [docs/security.md](docs/security.md) |
-| 5 | WebChannel transport (browser `firebase-js` support) |
-| 6 | Migration tooling: ~~streaming importer~~, ~~verifier~~, ~~reverse export~~ (all shipped, see [docs/cli.md](docs/cli.md)); bidirectional mirror remains |
+| 5 | ~~WebChannel transport (browser `firebase-js` support)~~ — shipped, see [docs/security.md](docs/security.md#browsers) |
+| 6 | Migration tooling: ~~streaming importer~~, ~~verifier~~, ~~reverse export~~, ~~whole-database copy both ways~~, ~~bidirectional mirror~~ — shipped, see [docs/cli.md](docs/cli.md) |
 
 Not in scope: Firebase Auth, Storage, FCM — Kor interoperates with them
 rather than replacing them.

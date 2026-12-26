@@ -9,6 +9,31 @@ set -euo pipefail
 : "${FIREBASE_NODE_MODULES:?trỏ tới node_modules có firebase, esbuild, playwright}"
 cd "$(dirname "$0")/../.."
 W=$(mktemp -d)
+mkdir -p "$W/backups" "$W/copy" "$W/site/dist/assets"
+echo '<h1>trang chủ</h1>' > "$W/site/dist/index.html"
+echo '1' > "$W/site/dist/assets/a.js"
+cat > "$W/site/firebase.json" <<'JSON'
+{ "hosting": { "public": "dist", "headers": [{ "source": "**", "headers": [{ "key": "X-Frame-Options", "value": "DENY" }] }],
+  "rewrites": [{ "source": "/api/**", "function": "hello" }, { "source": "**", "destination": "/index.html" }] } }
+JSON
+# ứng dụng thứ hai: thư mục functions riêng, có prebuild hỏng như khi nó cần file ở ngoài
+cp -r selfhost/example-functions "$W/fn2"
+rm -rf "$W/fn2/node_modules"
+cat > "$W/fn2/index.js" <<'JS'
+const { initializeApp } = require('firebase-admin/app');
+const { getFirestore } = require('firebase-admin/firestore');
+const { onRequest } = require('firebase-functions/v2/https');
+const { onSchedule } = require('firebase-functions/v2/scheduler');
+initializeApp();
+exports.second = onRequest(async (req, res) => {
+  const doc = getFirestore().doc('second/x');
+  await doc.set({ ok: true });
+  res.json({ ok: (await doc.get()).get('ok'), ip: req.ip, emulator: process.env.FIRESTORE_EMULATOR_HOST ?? null, own: process.env.CUA_RIENG ?? null });
+});
+exports.tick = onSchedule('every day 02:00', () => {});
+JS
+echo 'CUA_RIENG=2' > "$W/fn2/.env"
+node -e 'const f = process.argv[1], p = JSON.parse(require("fs").readFileSync(f)); p.scripts = { ...p.scripts, prebuild: "node ../khong-co.js", build: "node -v" }; require("fs").writeFileSync(f, JSON.stringify(p))' "$W/fn2/package.json"
 cat > "$W/env" <<ENV
 PROJECT_ID=demo-kor
 FIRESTORE_DATABASE=appdb
@@ -19,13 +44,20 @@ FIRESTORE_DOMAIN=localhost
 API_DOMAIN=api.localhost
 RULES_FILE=./selfhost/smoke/firestore.rules
 TUNNEL_TOKEN=khong-dung
+BACKUP_DIR=$W/backups
+BACKUP_COPY_DIR=$W/copy
+FUNCTIONS_DIR_2=$W/fn2
+WEB_DOMAINS=web.localhost
+WEB_DIR=$W/site
 ENV
-dc() { docker compose -p korsmoke --env-file "$W/env" -f docker-compose.yml -f docker-compose.web.yml --profile functions "$@"; }
+dc() { docker compose -p korsmoke --env-file "$W/env" -f docker-compose.yml -f docker-compose.web.yml -f docker-compose.site.yml -f docker-compose.app2.yml --profile functions "$@"; }
 finish() {
   code=$?
   [ $code -eq 0 ] || dc logs --tail 60
-  docker rm -f korsmoke-cf >/dev/null 2>&1 || true
+  docker rm -f korsmoke-cf korsmoke-alert korsmoke-monitor >/dev/null 2>&1 || true
   dc down -v >/dev/null 2>&1 || true
+  # bản sao lưu là của root
+  docker run --rm -v "$W:/w" caddy:2-alpine sh -c 'rm -rf /w/backups /w/copy' >/dev/null 2>&1 || true
   rm -rf "$W"
   exit $code
 }
@@ -49,9 +81,24 @@ curl -sS --fail http://127.0.0.1:8080/hello | grep -q '"path":"/"'
 
 step "hàm thấy IP do Caddy ghi, không tin IP người gọi tự khai"
 curl -sk --fail --resolve api.localhost:443:127.0.0.1 -H 'X-Forwarded-For: 6.6.6.6' https://api.localhost/hello > "$W/ip.json"
-# địa chỉ của kord là địa chỉ Caddy gọi api từ đó
 node -e 'const ip = JSON.parse(require("fs").readFileSync(process.argv[1])).ip.replace("::ffff:", ""); console.log("req.ip =", ip, "| caddy =", process.argv[2]); if (ip === "6.6.6.6" || process.argv[2].split(" ").includes(ip)) process.exit(1)' \
-  "$W/ip.json" "$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' "$(dc ps -q kord)")"
+  "$W/ip.json" "$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' "$(dc ps -q caddy)")"
+
+step "ứng dụng thứ hai, cùng tên miền API; hàm không thấy biến emulator"
+curl -sk --fail --resolve api.localhost:443:127.0.0.1 https://api.localhost/second > "$W/second.json"
+cat "$W/second.json"; echo
+grep -q '"ok":true,.*"emulator":null,"own":"2"' "$W/second.json"
+
+step "trang web theo firebase.json"
+web() { curl -sk --fail --resolve web.localhost:443:127.0.0.1 "$@"; }
+web -D "$W/h" https://web.localhost/don-hang/1 | grep -q 'trang chủ'
+grep -qi '^x-frame-options: DENY' "$W/h"
+web https://web.localhost/assets/a.js | grep -qx 1
+web 'https://web.localhost/api/x?q=1' | grep -q '"path":"/api/x","q":"1"'
+
+step "mạng: caddy không với tới PostgreSQL"
+if dc exec -T caddy nc -w 2 -z postgres 5432 2>/dev/null; then echo "caddy vào được postgres"; exit 1; fi
+dc exec -T caddy nc -w 2 -z kord 6567
 
 step "trình duyệt: callable, trigger, realtime, rules"
 "$FIREBASE_NODE_MODULES/.bin/esbuild" selfhost/smoke/page.mjs --bundle --format=iife --platform=browser \
@@ -125,23 +172,27 @@ notes() { dc exec -T api node -e '
   (async () => { '"$1"' })().then(() => process.exit(0), (e) => { console.error(e); process.exit(1); });
 '; }
 
-step "sao lưu và khôi phục"
+step "sao lưu tự động: bản đầu tiên có ngay, có chép sang nơi thứ hai"
 notes 'await notes.doc("cu").set({ text: "abc" }); await triggered("cu");'
-dc exec -T postgres pg_dump -U kor --clean --if-exists -f /tmp/backup.sql kor
-dc cp postgres:/tmp/backup.sql "$W/backup.sql"
+for i in $(seq 1 60); do dc exec -T backup test -s /backups/last-ok && break; sleep 2; done
+dc exec -T backup backup now
+dc exec -T backup sh -c 'ls /copy' | grep -q '^kor-.*\.dump$'
+B=$(dc exec -T backup sh -c 'ls /backups | grep dump$ | tail -n 1')
+
+step "khôi phục"
 admin -X DELETE 'http://127.0.0.1:8081/api/doc?path=things/d1' >/dev/null
-dc stop kord triggers api admin caddy
-dc cp "$W/backup.sql" postgres:/tmp/restore.sql
-dc exec -T postgres psql -U kor -d kor -q -v ON_ERROR_STOP=1 -f /tmp/restore.sql >/dev/null
-dc start kord triggers api admin caddy
+if dc exec -T backup backup restore "$B" 2>"$W/err"; then echo "khôi phục khi kord còn chạy"; exit 1; fi
+grep -q 'kết nối' "$W/err"
+dc stop kord triggers triggers2 api api2 admin
+dc exec -T backup backup restore "$B"
+dc start kord triggers triggers2 api api2 admin
 for i in $(seq 1 30); do admin 'http://127.0.0.1:8081/api/doc?path=things/d1' 2>/dev/null | grep -q '"v":1' && break; sleep 2; done
 admin 'http://127.0.0.1:8081/api/doc?path=things/d1' | grep -q '"v":1'
 
-step "khôi phục sang PostgreSQL mới: trigger không chạy lại, và vẫn chạy cho dữ liệu mới"
+step "khôi phục sang máy mới: trigger không chạy lại, và vẫn chạy cho dữ liệu mới"
 dc down -v
-dc up -d --wait postgres
-dc cp "$W/backup.sql" postgres:/tmp/restore.sql
-dc exec -T postgres psql -U kor -d kor -q -v ON_ERROR_STOP=1 -f /tmp/restore.sql >/dev/null
+dc up -d --wait postgres backup
+dc exec -T backup backup restore "$B"
 dc up -d
 for i in $(seq 1 30); do dc logs triggers | grep -q 'kor-functions started' && break; sleep 2; done
 sleep 5
@@ -157,21 +208,46 @@ notes '
 
 step "Cloudflare Tunnel: một proxy HTTPS đóng vai Cloudflare và cloudflared"
 tunnel() { dc -f docker-compose.tunnel.yml "$@"; }
-tunnel up -d kord caddy api triggers
-if docker port "$(tunnel ps -q kord)" | grep -E '^(80|443)/'; then echo "vẫn còn mở cổng 80/443"; exit 1; fi
+tunnel up -d kord caddy api api2 web triggers
+if docker port "$(tunnel ps -q caddy)" | grep -E '^(80|443)/'; then echo "vẫn còn mở cổng 80/443"; exit 1; fi
 cat > "$W/cf.Caddyfile" <<'CF'
-localhost, api.localhost {
+localhost, api.localhost, web.localhost {
 	tls internal
-	reverse_proxy kord:80 {
+	reverse_proxy caddy:80 {
 		header_up CF-Connecting-IP 203.0.113.9
 	}
 }
 CF
-docker run -d --name korsmoke-cf --network korsmoke_default -p 443:443 -v "$W/cf.Caddyfile:/etc/caddy/Caddyfile:ro" caddy:2-alpine >/dev/null
+docker run -d --name korsmoke-cf --network korsmoke_tunnel -p 443:443 -v "$W/cf.Caddyfile:/etc/caddy/Caddyfile:ro" caddy:2-alpine >/dev/null
 hello() { curl -sk --fail --resolve api.localhost:443:127.0.0.1 -H 'X-Forwarded-For: 6.6.6.6' -H 'CF-Connecting-IP: 6.6.6.6' https://api.localhost/hello; }
 for i in $(seq 1 30); do hello >/dev/null && break; sleep 2; done
 hello | grep -q '"ip":"203.0.113.9"'
+curl -sk --fail --resolve api.localhost:443:127.0.0.1 https://api.localhost/second | grep -q '"ip":"203.0.113.9"'
+web https://web.localhost/ | grep -q 'trang chủ'
 sleep 5
 node selfhost/smoke/browser.cjs "$W/b.js"
+
+step "kord khởi động lại: request chờ nó lên, trình duyệt chạy tiếp"
+tunnel stop kord
+(sleep 3; tunnel start kord) &
+code=$(curl -sk -o /dev/null -w '%{http_code}' --resolve localhost:443:127.0.0.1 -H 'Origin: https://example.test' -H 'content-type: application/json' \
+  -d '{}' 'https://localhost/v1/projects/demo-kor/databases/(default)/documents:beginTransaction')
+wait
+test "$code" = 200
+node selfhost/smoke/browser.cjs "$W/b.js"
+
+step "canh chừng: kord tắt thì báo, chạy lại thì báo đã ổn"
+cat > "$W/alert.js" <<'JS'
+require("http").createServer((q, s) => { let b = ""; q.on("data", (c) => b += c); q.on("end", () => { console.log(b); s.end(); }); }).listen(9000);
+JS
+docker run -d --name korsmoke-alert --network korsmoke_app -v "$W/alert.js:/a.js:ro" node:22-alpine node /a.js >/dev/null
+dc run -d --name korsmoke-monitor -e MONITOR_EVERY=1 -e ALERT_URL=http://korsmoke-alert:9000 monitor >/dev/null
+told() { for i in $(seq 1 60); do docker logs korsmoke-alert 2>&1 | grep -q "$1" && return; sleep 1; done; docker logs korsmoke-monitor; return 1; }
+sleep 5
+dc stop kord
+told 'HỎNG: Kor'
+dc start kord
+told 'Đã ổn lại: Kor'
+docker logs korsmoke-alert
 
 step "TẤT CẢ ĐỀU QUA"

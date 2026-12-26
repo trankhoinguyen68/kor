@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -142,4 +143,17 @@ func TestWholeDatabaseBothWays(t *testing.T) {
 	if !get(google, "many/000000").UpdateTime.Equal(untouched) {
 		t.Error("an unchanged document was written again")
 	}
+}
+
+func TestConnectWithPoolSettings(t *testing.T) {
+	dsn := pgtest.DSN(t)
+	sep := "?"
+	if strings.Contains(dsn, "?") {
+		sep = "&"
+	}
+	conn, err := pgConnect(context.Background(), dsn+sep+"pool_max_conns=20")
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn.Close(context.Background())
 }

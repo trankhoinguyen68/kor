@@ -177,6 +177,18 @@ Deploy the functions it serves **off** Cloud Functions in the same change
 write that still lands on Google, and Google's copy fires on writes Kor never
 sees.
 
+### Limits and restarts
+
+- `timeoutSeconds` holds (60 when the code sets none). A function past it counts
+  as failed; there is no instance to throw away, so its code runs on, but
+  nothing waits for it and a schedule's next slot is free.
+- A schedule missed while the runtime was down for less than an hour runs once
+  on start. A run cut off by a stop or crash runs again once.
+- On SIGTERM running handlers get 50 seconds. Give the service manager more
+  than that.
+- `FIRESTORE_EMULATOR_HOST` is there for the Firestore SDK only. The code does
+  not see it, so a check for "am I under the emulator" says no.
+
 Metrics on `--metrics`: `kor_functions_events_total`,
 `kor_functions_invocations_total`, `kor_functions_failures_total`,
 `kor_functions_events_without_images_total`,

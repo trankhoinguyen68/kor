@@ -1,22 +1,29 @@
 # Đưa ra internet bằng Cloudflare Tunnel: không cần mở cổng, không cần IP tĩnh.
 # Dùng CHUNG với docker-compose.web.yml, đặt sau nó:
 #   docker compose -f docker-compose.yml -f docker-compose.web.yml -f docker-compose.tunnel.yml --profile functions up -d --build
-# Trên Cloudflare, cả FIRESTORE_DOMAIN lẫn API_DOMAIN đều trỏ về http://kord:80
+# Trên Cloudflare, mọi tên miền đều trỏ về http://caddy:80
 services:
-  kord:
-    # Cloudflare lo HTTPS, máy này không mở 80/443 nữa.
-    ports: !override
-      - "127.0.0.1:${KOR_PORT:-6565}:6565"
-
   caddy:
+    # Cloudflare lo HTTPS, máy này không mở 80/443 nữa.
+    ports: !reset []
     volumes:
       - ./selfhost/Caddyfile.tunnel:/etc/caddy/Caddyfile:ro
+    networks: [tunnel]
 
   cloudflared:
     image: cloudflare/cloudflared:2026.12.2
     restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: 20m
+        max-file: "5"
     command: tunnel --no-autoupdate run
     environment:
       TUNNEL_TOKEN: ${TUNNEL_TOKEN:?dat TUNNEL_TOKEN trong .env}
+    networks: [tunnel]
     depends_on:
       - caddy
+
+networks:
+  tunnel:

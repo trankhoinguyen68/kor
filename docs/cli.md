@@ -1,6 +1,6 @@
 # `kor` — command-line reference
 
-One binary, six subcommands:
+One binary:
 
 | | |
 |---|---|
@@ -10,6 +10,10 @@ One binary, six subcommands:
 | [`stats`](#kor-stats) | what Kor currently holds |
 | [`bench`](#kor-bench) | interleaved point-read latency, Kor vs Firestore |
 | [`index`](#kor-index) | register, backfill and inspect composite indexes |
+| [`import`/`export`/`verify` `-all`](#the-whole-database) | the whole database, subcollections included |
+| [`mirror`](#kor-mirror) | keep collection trees the same on both sides |
+| [`ttl`](#kor-ttl) | delete documents that have expired |
+| `health` | exit 0 when kord can serve (for container health checks) |
 
 Flags shared by everything that talks to both stores:
 
@@ -120,6 +124,67 @@ Comparison is structural, not textual. Timestamps compare by instant at
 microsecond precision (Firestore's own resolution), bytes by content, references
 by path, geopoints by coordinate, and `NaN` equals `NaN` — so int64 beyond 2^53
 and the awkward doubles do not produce phantom mismatches.
+
+---
+
+## The whole database
+
+`-all` in place of `-collection` takes every document, subcollections and
+documents under missing parents included.
+
+```bash
+kor import -all -project my-project            # Firestore → Kor
+kor verify -all -project my-project            # both directions; exit 1 on any difference
+kor export -all -project my-project -dry-run   # Kor → Firestore
+```
+
+| Flag | Meaning |
+|---|---|
+| `-database` | database id, default `(default)` |
+| `-prune` | afterwards, delete documents the source does not have |
+| `-dry-run` | read and report, write nothing |
+| `-state`, `-resume-after` | continue an interrupted run; the state file is removed when a run completes |
+| `-rate` | `export` only: documents written per second, default `400` |
+
+- Documents that are already the same are not written, so a second run costs
+  reads only.
+- Into Kor, documents keep their create and update times (on the trusted
+  endpoint, which any process that reaches it controls anyway). Firestore does
+  not accept them: what `export` writes gets new times there, what it leaves
+  alone keeps the old ones.
+- `-prune` checks each candidate by name before deleting it, and refuses when
+  the source is empty. Never prune towards the side that has taken writes.
+- `export` skips and lists documents over 1 MiB, and then exits 1.
+- `verify` prints `missing=` `mismatch=` `extra=` (only in Kor) and `times=`
+  (same fields, different create or update time).
+
+---
+
+## `kor mirror`
+
+Follows both sides and copies each change to the other, for collections named
+with `-roots`, while clients are split between Firestore and Kor.
+
+**It can lose writes.** Its first start copies Firestore over Kor, and when both
+sides change one document, one of the two versions is overwritten. Use it for
+data that tolerates that; move a system of record with one `import -all -prune`
+while writes are stopped.
+
+---
+
+## `kor ttl`
+
+```bash
+kor ttl apply -file firestore.indexes.json     # the policies in fieldOverrides
+kor ttl set -collection sessions -field expiresAt
+kor ttl drop -collection sessions
+kor ttl list
+```
+
+As on Firestore, a policy covers every collection with that id, and a document
+expires when the field holds a timestamp in the past. kord deletes expired
+documents every ten minutes, with ordinary commits: listeners and triggers see
+them. Needs `KORD_PG_DSN`.
 
 ---
 

@@ -1,11 +1,24 @@
+# kord hay api đang khởi động lại: giữ request tối đa 15 giây chờ nó lên, thay vì báo lỗi ngay.
+(cho) {
+	lb_try_duration 15s
+	lb_try_interval 250ms
+}
+
 {$FIRESTORE_DOMAIN} {
 	@web path /v1/* /google.firestore.v1.Firestore/*/channel*
-	reverse_proxy @web 127.0.0.1:6568 {
+	reverse_proxy @web kord:6568 {
+		import cho
 		flush_interval -1
 	}
-	reverse_proxy h2c://127.0.0.1:6567
+	reverse_proxy h2c://kord:6567 {
+		import cho
+	}
 }
 
 {$API_DOMAIN} {
-	reverse_proxy api:8080
+	reverse_proxy api:8080 {
+		import cho
+	}
 }
+
+import sites/*.caddy

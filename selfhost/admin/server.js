@@ -129,6 +129,7 @@ http.createServer(async (req, res) => {
     });
     res.end(body);
   };
+  if (req.url === '/health') return send(200, 'ok', 'text/plain');
   if (!crypto.timingSafeEqual(sha(req.headers.authorization || ''), expected)) {
     return send(401, 'Cần đăng nhập', 'text/plain; charset=utf-8', { 'www-authenticate': 'Basic realm="kor-admin"' });
   }

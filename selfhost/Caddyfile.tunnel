@@ -4,12 +4,22 @@
 	auto_https off
 }
 
+(cho) {
+	# kord hay api đang khởi động lại: giữ request tối đa 15 giây chờ nó lên.
+	lb_try_duration 15s
+	lb_try_interval 250ms
+	# IP thật của người gọi, do Cloudflare ghi (người gọi tự khai không có tác dụng).
+	header_up X-Forwarded-For {http.request.header.CF-Connecting-IP}
+	header_up X-Forwarded-Proto https
+}
+
 http://{$FIRESTORE_DOMAIN} {
 	# Dữ liệu có phân quyền: không cho Cloudflare giữ bản sao.
 	header >Cache-Control "no-store"
 	@web path /v1/* /google.firestore.v1.Firestore/*/channel*
 	handle @web {
-		reverse_proxy 127.0.0.1:6568 {
+		reverse_proxy kord:6568 {
+			import cho
 			flush_interval -1
 		}
 	}
@@ -21,8 +31,8 @@ http://{$FIRESTORE_DOMAIN} {
 
 http://{$API_DOMAIN} {
 	reverse_proxy api:8080 {
-		# IP thật của người gọi, do Cloudflare ghi (người gọi tự khai không có tác dụng).
-		header_up X-Forwarded-For {http.request.header.CF-Connecting-IP}
-		header_up X-Forwarded-Proto https
+		import cho
 	}
 }
+
+import sites/*.tunnel
