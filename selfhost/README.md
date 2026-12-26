@@ -27,6 +27,7 @@ bản alpha: **sao lưu đều, thử kỹ trước khi dùng thật.**
 | `triggers` | `onDocument*`, `onSchedule` | profile `functions` |
 | `api` | `onRequest`, `onCall` | profile `functions` |
 | `caddy` | HTTPS cho web/app bên ngoài | thêm `docker-compose.web.yml` |
+| `cloudflared` | Ra internet qua Cloudflare, không mở cổng | thêm `docker-compose.tunnel.yml` |
 
 **Vẫn nằm ở Google:** Firebase Auth (đăng nhập), Storage, FCM.
 **Không chạy được:** trigger của Auth, Storage, Pub/Sub, task queue; trigger Firestore kiểu v1;
@@ -36,6 +37,7 @@ trigger có ký tự đại diện ở tên collection (`{col}/{id}`).
 
 - Docker kèm **Compose 2.24 trở lên** (`docker compose version`). Windows/Mac dùng Docker Desktop.
 - Để web gọi vào: hai tên miền (hoặc tên miền phụ) trỏ về máy, mở được cổng 80 và 443.
+  Không mở cổng được thì dùng [Cloudflare Tunnel](#không-mở-cổng-được-dùng-cloudflare-tunnel).
 
 ## Chạy thử (5 phút)
 
@@ -83,6 +85,7 @@ Trên PowerShell dùng `curl.exe` thay cho `curl`.
 | `TRUST_PROXY` | | Số lớp reverse proxy trước hàm. Mặc định 1 (Caddy) |
 | `FIRESTORE_DOMAIN`, `API_DOMAIN` | khi mở web | Hai tên miền |
 | `WEB_ORIGINS` | khi mở web | Địa chỉ web được gọi vào, cách nhau bằng dấu phẩy, không có `/` cuối |
+| `TUNNEL_TOKEN` | khi dùng Cloudflare Tunnel | Token của tunnel. Giữ kín như mật khẩu |
 | `RULES_FILE` | | File `firestore.rules`. Mặc định khoá hết |
 | `RULES_LIST_ABSENT_FIELDS` | | `1` để query danh sách được chấp nhận như emulator Firestore (xem bước 1) |
 | `CHANGELOG_RETENTION` | | Giữ nhật ký thay đổi bao lâu. Mặc định `168h` (7 ngày), tối thiểu `1h`, `0` = giữ mãi. `triggers` tắt lâu hơn mức này sẽ sót sự kiện |
@@ -219,6 +222,42 @@ const functions = getFunctions(app, "https://api.example.com");
   tới function (kiểu `/api/**`) không trỏ sang server ngoài được: web phải gọi thẳng `API_DOMAIN`
   (hàm cần bật CORS, cookie thành khác site), hoặc chuyển cả web về chạy sau Caddy.
 
+### Không mở cổng được: dùng Cloudflare Tunnel
+
+Máy tự nối ra Cloudflare, nên không cần mở cổng 80/443, không cần IP tĩnh. Tên miền phải đang do
+Cloudflare quản lý.
+
+> **Chỉ dùng cho web.** SDK Android, iOS và Flutter (bản điện thoại) nói gRPC, thứ mà Cloudflare Tunnel
+> [chưa hỗ trợ](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/use-cases/grpc/)
+> cho tên miền công khai. Có app điện thoại đọc thẳng Firestore thì dùng cách mở cổng ở trên.
+
+1. Vào [Cloudflare](https://dash.cloudflare.com) → **Networking → Tunnels → Create a tunnel**, đặt tên.
+   Màn hình sau hiện một lệnh cài đặt: **đừng chạy**, chỉ chép chuỗi dài bắt đầu bằng `eyJ`. Đó là token.
+2. Điền `.env` (bốn dòng ở bước 5 vẫn cần):
+
+   ```ini
+   TUNNEL_TOKEN=eyJ...
+   COMPOSE_FILE=docker-compose.yml:docker-compose.web.yml:docker-compose.tunnel.yml
+   ```
+
+   Có dùng `docker-compose.sa.yml` thì thêm vào cuối dòng. `COMPOSE_PATH_SEPARATOR=:` vẫn giữ.
+3. Chạy `docker compose up -d --build`, đợi trang Cloudflare báo tunnel đã kết nối.
+4. Mở tunnel đó, tab **Routes → Add route → Published application**, thêm hai dòng:
+
+   | Tên miền | Service URL |
+   |---|---|
+   | `db.example.com` (đúng `FIRESTORE_DOMAIN`) | `http://kord:80` |
+   | `api.example.com` (đúng `API_DOMAIN`) | `http://kord:80` |
+
+5. Thử: mở `https://api.example.com/<tên hàm onRequest>`. Code web sửa y như ở trên.
+
+- **Đừng** thêm route nào tới `kord:6565`, `kord:6566` hay `admin:8081`: hai cổng đầu không có xác thực, ai
+  vào cũng đọc và xoá được hết dữ liệu.
+- Chứng chỉ miễn phí của Cloudflare chỉ phủ một cấp: `db.example.com` được, `db.app.example.com` thì không.
+- Hàm chạy quá 125 giây mà chưa trả lời thì Cloudflare cắt (lỗi 524).
+- Đừng bật Cloudflare Access hay thử thách chống bot cho hai tên miền này, web sẽ không gọi được.
+- Lộ token thì vào trang tunnel đổi token mới ngay.
+
 ## Nhiều dự án trên một máy
 
 Mỗi dự án một thư mục riêng. Compose đặt tên theo thư mục nên dữ liệu không lẫn nhau.
@@ -229,8 +268,8 @@ git clone https://github.com/trankhoinguyen68/kor.git kor-duan-b
 
 Trong `.env` của dự án thứ hai, đổi cổng: `KOR_PORT=6575`, `ADMIN_PORT=8091`, `API_PORT=8090`.
 
-Cổng 80/443 chỉ một bộ giữ được. Muốn mở web cho hai dự án trên cùng một máy thì cần một reverse
-proxy dùng chung, bộ này chưa làm sẵn.
+Cổng 80/443 chỉ một bộ giữ được. Muốn mở web cho nhiều dự án trên cùng một máy thì dùng
+[Cloudflare Tunnel](#không-mở-cổng-được-dùng-cloudflare-tunnel), mỗi dự án một tunnel riêng.
 
 ## Vận hành
 
@@ -291,6 +330,8 @@ git merge upstream/main
 | Trigger không chạy ngay sau khi khởi động | Đợi vài giây. Ghi trước lúc đăng ký xong không kích hoạt |
 | `permission-denied` ở web | Chưa đặt `RULES_FILE`, hoặc Kor chặn chặt hơn (xem bước 1, gồm `RULES_LIST_ABSENT_FIELDS`) |
 | Web mất kết nối sau khi `kord` khởi động lại | Caddy dùng chung mạng với `kord`: `docker compose restart caddy` |
+| Cloudflare báo 502 | Service URL phải là `http://kord:80`. Vừa khởi động lại `kord` thì `docker compose restart caddy` |
+| Cloudflare báo 1033 | Tunnel chưa nối: `docker compose logs cloudflared`, xem lại `TUNNEL_TOKEN` |
 | Lỗi CORS | `WEB_ORIGINS` phải đúng địa chỉ web, gồm cả `https://` |
 | Không có chứng chỉ HTTPS | Tên miền chưa trỏ đúng, hoặc cổng 80/443 bị chặn: `docker compose logs caddy` |
 | Đổi `POSTGRES_PASSWORD` xong không kết nối được | Mật khẩu cũ vẫn nằm trong dữ liệu. Đặt lại như cũ |
@@ -307,7 +348,8 @@ git merge upstream/main
 GitHub Actions dựng cả bộ và chạy [`smoke/run.sh`](smoke/run.sh) mỗi lần push:
 trang quản trị (database đặt tên riêng), `onRequest`, `onCall`, trigger, realtime trên trình duyệt
 qua HTTPS, rules chặn đúng, IP người gọi, query trong transaction, `recursiveDelete`, lệnh chép cả
-database, index, sao lưu và khôi phục (cả sang một PostgreSQL mới).
+database, index, sao lưu và khôi phục (cả sang một PostgreSQL mới),
+và cấu hình Cloudflare Tunnel với một proxy đóng vai Cloudflare.
 
 Đã chạy thử thêm (một lần, không nằm trong CI) với một ứng dụng thật có sẵn: hơn 150 test viết cho
 emulator Firestore cho kết quả **giống hệt** emulator 1.22.0 từng test một (bật
@@ -326,4 +368,4 @@ liệu đổi realtime đều chạy (đăng nhập qua emulator Auth).
 hàm `onRequest`/`onCall` chung một tiến trình, một hàm sập thì cả nhóm khởi động lại).
 
 **Chưa kiểm:** đăng nhập thật bằng Firebase Auth với bộ này, service account, `kor import` từ
-Firestore thật (mới thử với emulator), tên miền thật, máy Windows/Mac, tải nặng.
+Firestore thật (mới thử với emulator), tên miền thật, tunnel Cloudflare thật, máy Windows/Mac, tải nặng.

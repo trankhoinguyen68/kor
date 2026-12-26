@@ -18,11 +18,13 @@ WEB_ORIGINS=https://example.test
 FIRESTORE_DOMAIN=localhost
 API_DOMAIN=api.localhost
 RULES_FILE=./selfhost/smoke/firestore.rules
+TUNNEL_TOKEN=khong-dung
 ENV
 dc() { docker compose -p korsmoke --env-file "$W/env" -f docker-compose.yml -f docker-compose.web.yml --profile functions "$@"; }
 finish() {
   code=$?
   [ $code -eq 0 ] || dc logs --tail 60
+  docker rm -f korsmoke-cf >/dev/null 2>&1 || true
   dc down -v >/dev/null 2>&1 || true
   rm -rf "$W"
   exit $code
@@ -152,5 +154,24 @@ notes '
   await triggered("moi");
   if ((await notes.doc("cu").get()).get("length") !== undefined) throw new Error("trigger chạy lại trên dữ liệu cũ");
 '
+
+step "Cloudflare Tunnel: một proxy HTTPS đóng vai Cloudflare và cloudflared"
+tunnel() { dc -f docker-compose.tunnel.yml "$@"; }
+tunnel up -d kord caddy api triggers
+if docker port "$(tunnel ps -q kord)" | grep -E '^(80|443)/'; then echo "vẫn còn mở cổng 80/443"; exit 1; fi
+cat > "$W/cf.Caddyfile" <<'CF'
+localhost, api.localhost {
+	tls internal
+	reverse_proxy kord:80 {
+		header_up CF-Connecting-IP 203.0.113.9
+	}
+}
+CF
+docker run -d --name korsmoke-cf --network korsmoke_default -p 443:443 -v "$W/cf.Caddyfile:/etc/caddy/Caddyfile:ro" caddy:2-alpine >/dev/null
+hello() { curl -sk --fail --resolve api.localhost:443:127.0.0.1 -H 'X-Forwarded-For: 6.6.6.6' -H 'CF-Connecting-IP: 6.6.6.6' https://api.localhost/hello; }
+for i in $(seq 1 30); do hello >/dev/null && break; sleep 2; done
+hello | grep -q '"ip":"203.0.113.9"'
+sleep 5
+node selfhost/smoke/browser.cjs "$W/b.js"
 
 step "TẤT CẢ ĐỀU QUA"
