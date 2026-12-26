@@ -76,6 +76,23 @@ curl -X POST http://localhost:8080/addNote -H "Content-Type: application/json" -
 
 Trên PowerShell dùng `curl.exe` thay cho `curl`.
 
+## Cài thật bằng hỏi–đáp
+
+```bash
+selfhost/setup.sh
+```
+
+Nó hỏi vài câu (project, rules, functions, tên miền, Cloudflare Tunnel, RAM), tự sinh mật khẩu rồi viết `.env`.
+Chạy lại lúc nào cũng được, Enter để giữ giá trị cũ. Xong thì `docker compose up -d --build`, rồi khám:
+
+```bash
+selfhost/check.sh
+```
+
+Nó xem service nào chết, có cổng nào lộ ra ngoài, `.env` có lọt vào git, rules có chỗ nào cho ai cũng ghi, tên miền
+có tới được và có chặn người lạ, và có bản sao lưu trong ngày không. Không sửa gì. Muốn hiểu hay tự sửa từng dòng thì
+xem bảng dưới.
+
 ## Cấu hình (`.env`)
 
 | Biến | Bắt buộc | Ý nghĩa |
@@ -286,8 +303,9 @@ Cloudflare quản lý.
 > cho tên miền công khai. Có app điện thoại đọc thẳng Firestore thì dùng cách mở cổng ở trên.
 
 1. Vào [Cloudflare](https://dash.cloudflare.com) → **Networking → Tunnels → Create a tunnel**, đặt tên.
-   Màn hình sau hiện một lệnh cài đặt: **đừng chạy**, chỉ chép chuỗi dài bắt đầu bằng `eyJ`. Đó là token.
-2. Điền `.env` (các dòng ở bước 5 vẫn cần):
+   Màn hình sau hiện một lệnh cài đặt: **đừng chạy**, chép nguyên lệnh đó.
+2. Chạy `selfhost/setup.sh`, chọn Cloudflare Tunnel rồi dán vào. Hoặc tự điền `.env` (token là chuỗi dài bắt đầu bằng
+   `eyJ`; các dòng ở bước 5 vẫn cần):
 
    ```ini
    TUNNEL_TOKEN=eyJ...
@@ -368,6 +386,30 @@ RCLONE_REMOTE=gdrive:kor-backup
 
 > Bản sao lưu nằm cùng máy thì **mất máy là mất luôn**. Đặt ít nhất một trong hai cách chép ra ngoài. Bản sao lưu
 > chứa toàn bộ dữ liệu, không mã hoá: chép lên mạng thì dùng remote kiểu `crypt` của rclone.
+
+**NAS (TrueNAS, Synology...).** Chia sẻ một thư mục qua NFS cho riêng IP máy này, cho phép `root` ghi (TrueNAS:
+Maproot User = `root`), và bật snapshot bên NAS để máy này có bị phá thì bản sao lưu vẫn còn. Trên máy chạy Kor:
+
+```bash
+sudo apt install -y nfs-common && sudo mkdir -p /mnt/nas && sudo chattr +i /mnt/nas
+```
+
+```bash
+echo '10.10.10.2:/mnt/tank/kor-backup /mnt/nas nfs4 _netdev,nofail,soft,timeo=100 0 0' | sudo tee -a /etc/fstab
+```
+
+```bash
+sudo systemctl daemon-reload && sudo mount /mnt/nas && sudo mkdir -p /mnt/nas/kor
+```
+
+`chattr +i` để lúc NAS chưa gắn được thì service `backup` không chạy, thay vì lặng lẽ ghi vào ổ của máy này. Cho Docker
+đợi NAS lúc khởi động máy (NAS hỏng thì Kor vẫn chạy):
+
+```bash
+sudo mkdir -p /etc/systemd/system/docker.service.d && printf '[Unit]\nAfter=mnt-nas.mount\n' | sudo tee /etc/systemd/system/docker.service.d/nas.conf
+```
+
+**Đừng để dữ liệu của PostgreSQL (`kor-pgdata`) trên NAS**: chậm, và NAS khởi động lại là Kor đứng theo.
 
 Tạo `rclone.conf`: `docker compose run --rm backup rclone config`, làm theo hướng dẫn trên màn hình
 (`RCLONE_DIR` phải đặt trước).

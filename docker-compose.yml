@@ -16,6 +16,8 @@ x-functions: &functions
     additional_contexts:
       userfns: ${FUNCTIONS_DIR:-./selfhost/example-functions}
   restart: unless-stopped
+  security_opt: ["no-new-privileges:true"]
+  cap_drop: [ALL]
   logging: *logging
   env_file:
     - path: ${FUNCTIONS_DIR:-./selfhost/example-functions}/.env
@@ -80,6 +82,8 @@ services:
   kord:
     build: .
     restart: unless-stopped
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
     logging: *logging
     environment:
       KORD_PG_DSN: postgres://kor:${POSTGRES_PASSWORD}@postgres:5432/kor?sslmode=disable&pool_max_conns=${KORD_CONNECTIONS:-20}
@@ -112,6 +116,8 @@ services:
     build: ./selfhost/admin
     init: true
     restart: unless-stopped
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
     logging: *logging
     environment:
       FIRESTORE_EMULATOR_HOST: kord:6565

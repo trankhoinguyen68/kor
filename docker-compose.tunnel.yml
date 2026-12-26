@@ -13,6 +13,8 @@ services:
   cloudflared:
     image: cloudflare/cloudflared:2026.12.2
     restart: unless-stopped
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
     logging:
       driver: json-file
       options:

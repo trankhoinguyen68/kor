@@ -65,6 +65,16 @@ trap finish EXIT
 step() { echo "== $*"; }
 admin() { curl -sS --fail -u admin:smoke-test-pass -H 'x-kor-admin: 1' "$@"; }
 
+step "setup.sh: hỏi đáp ra .env đúng, chạy lại không đổi"
+printf '%s\n' 'SAI TEN' demo-kor '' '' '' '' 1 https://db.example.com db.example.com api.example.com https://example.com/ https://example.com \
+  example.com "$W/site" 'dán nhầm' "sudo cloudflared service install eyJ$(printf 'a%.0s' $(seq 60))" '' 32 | ENV_FILE="$W/setup.env" selfhost/setup.sh >/dev/null 2>&1
+docker compose --env-file "$W/setup.env" config --services | sort | tr '\n' ' ' | grep -q 'admin api backup caddy cloudflared kord monitor postgres triggers web'
+test "$(stat -c %a "$W/setup.env")" = 600
+cp "$W/setup.env" "$W/setup.old"
+printf '\n%.0s' $(seq 30) | ENV_FILE="$W/setup.env" selfhost/setup.sh >/dev/null 2>&1
+cmp "$W/setup.env" "$W/setup.old"
+check() { CHECK_CURL=-k selfhost/check.sh -p korsmoke --env-file "$W/env" -f docker-compose.yml -f docker-compose.web.yml -f docker-compose.site.yml -f docker-compose.app2.yml --profile functions; }
+
 step "build và chạy"
 dc up -d --build
 for i in $(seq 1 60); do admin http://127.0.0.1:8081/api/collections >/dev/null 2>&1 && break; sleep 2; done
@@ -179,6 +189,9 @@ dc exec -T backup backup now
 dc exec -T backup sh -c 'ls /copy' | grep -q '^kor-.*\.dump$'
 B=$(dc exec -T backup sh -c 'ls /backups | grep dump$ | tail -n 1')
 
+step "check.sh: bộ này không có gì hỏng"
+check
+
 step "khôi phục"
 admin -X DELETE 'http://127.0.0.1:8081/api/doc?path=things/d1' >/dev/null
 if dc exec -T backup backup restore "$B" 2>"$W/err"; then echo "khôi phục khi kord còn chạy"; exit 1; fi
@@ -246,6 +259,8 @@ told() { for i in $(seq 1 60); do docker logs korsmoke-alert 2>&1 | grep -q "$1"
 sleep 5
 dc stop kord
 told 'HỎNG: Kor'
+if check >"$W/check"; then echo "check.sh không thấy kord tắt"; exit 1; fi
+grep -q 'HỎNG  kord' "$W/check"
 dc start kord
 told 'Đã ổn lại: Kor'
 docker logs korsmoke-alert
